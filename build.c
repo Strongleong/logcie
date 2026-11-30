@@ -1,729 +1,2263 @@
-#include <dirent.h>
+/*
+ * build.c
+ *
+ * Bootstrap: cc -o build build.c
+ * Run:       ./build [options]
+ *
+ * Crappy C/C++ build system that I build myself
+ *
+ * Configure targets in main():
+ *
+ *   build_dir(&options, "src", "app");       // All sources -> one executable
+ *   build_subdirs(&options, "examples");     // Each subdirectory -> one executable
+ *   build_file(&options, "tools/foo.c");     // One source file -> one executable
+ *
+ * Source discovery is recursive for build_dir() and build_subdirs().
+ * Supported extensions: .c, .cpp, .cc, .cxx. C and C++ cannot be mixed
+ * within one target.
+ *
+ * Optional arguments:
+ *   .flags  Additional compiler arguments.
+ *   .suffix Output suffix (build_file and build_subdirs).
+ *
+ * Per-target flags files:
+ *   src/build.flags                  build_dir()
+ *   examples/foo/build.flags         build_subdirs()
+ *   tools/foo.flags                  build_file("tools/foo.c")
+ *
+ * Flags files contain additional compiler arguments separated by whitespace.
+ * Shell quoting is not supported. Missing files are ignored.
+ *
+ * Project defaults are near the top of this file. Add project-specific
+ * targets, commands and build steps in main().
+ *
+ * Grep for CHANGEME to find places where you can change stuff
+ *
+ * Run ./build --help for available options.
+ * Run ./build tests to execute the .tspec test suite.
+ *
+ * License: MIT or public domain, at your choice you fucking pig
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <assert.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <direct.h>
-#include <io.h>
 #include <process.h>
+#include <sys/stat.h>
 #include <windows.h>
-
-// ERROR from windows clashes with logging macros in optly
-#ifdef ERROR
-#undef ERROR
-#endif
-
-#define mkdir(path, mode) _mkdir(path)
-#define PATH_SEP          "\\"
-#define PATH_LIST_SEP     ';'
 #else
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
-#define PATH_SEP      "/"
-#define PATH_LIST_SEP ':'
-#endif  // _WIN32
+// CHANGEME: Some memory limits and default stuff
 
-#define ARR_LEN(array) ((int)sizeof(array) / (int)sizeof((array)[0]))
+#define BUILD_SELF_SOURCE "build.c"
+#define BUILD_PATH_MAX    4096
+#define BUILD_NAME_MAX    260
+#define BUILD_COMMAND_MAX 8192
+#define BUILD_MAX_ENTRIES 256
+#define BUILD_MAX_SOURCES 64
+#define BUILD_MAX_FLAGS   64
+#define BUILD_MAX_ARGS    256
+#define BUILD_MAX_TARGETS 256
 
-#define LOGCIE_MODULE "build"
-#define LOGCIE_IMPLEMENTATION
-#include "logcie.h"
+#define BUILD_DEFAULT_CC     "clang"
+#define BUILD_DEFAULT_CXX    "clang++"
+#define BUILD_DEFAULT_OUTDIR "out"
+#define BUILD_DEFAULT_TSPEC  "strum"
+#define BUILD_C_STANDARD     "c99"
+#define BUILD_CPP_STANDARD   "c++11"
 
+static const char *const build_common_flags[]  = {"-Wall", "-Wextra", NULL};
+static const char *const build_release_flags[] = {"-O3", NULL};
+static const char *const build_debug_flags[]   = {"-O0", "-g3", NULL};
+static const char *const build_include_flags[] = {"-I.", "-I./libs", NULL};
+
+typedef enum BuildLogLevel {
+  BUILD_LOG_TRACE,
+  BUILD_LOG_DEBUG,
+  BUILD_LOG_VERBOSE,
+  BUILD_LOG_INFO,
+  BUILD_LOG_WARN,
+  BUILD_LOG_ERROR,
+  BUILD_LOG_FATAL
+} BuildLogLevel;
+
+// CHANGEME: Colors of logging levels
+//
+static const char *const build_log_levels[] = {
+  "\x1b[90;20mTRACE\x1b[0m",
+  "\x1b[90;20mDEBUG\x1b[0m",
+  "\x1b[90;20mVERBOSE\x1b[0m",
+  "\x1b[36;20mINFO\x1b[0m",
+  "\x1b[33;20mWARN\x1b[0m",
+  "\x1b[31;20mERROR\x1b[0m",
+  "\x1b[31;1mFATA\x1b[0mL"
+};
+
+static void build_log(BuildLogLevel level, const char *format, ...) {
+  FILE *stream = level >= BUILD_LOG_WARN ? stderr : stdout;
+
+  fprintf(stream, "\x1b[90;20m[BUILD]\x1b[0m %-18s", build_log_levels[level]);
+
+  va_list args;
+  va_start(args, format);
+  vfprintf(stream, format, args);
+  va_end(args);
+
+  fputc('\n', stream);
+  fflush(stream);
+}
+
+#define LOG_TRACE(...)   build_log(BUILD_LOG_TRACE, __VA_ARGS__)
+#define LOG_DEBUG(...)   build_log(BUILD_LOG_DEBUG, __VA_ARGS__)
+#define LOG_VERBOSE(...) build_log(BUILD_LOG_VERBOSE, __VA_ARGS__)
+#define LOG_INFO(...)    build_log(BUILD_LOG_INFO, __VA_ARGS__)
+#define LOG_WARN(...)    build_log(BUILD_LOG_WARN, __VA_ARGS__)
+#define LOG_ERROR(...)   build_log(BUILD_LOG_ERROR, __VA_ARGS__)
+#define LOG_FATAL(...)   build_log(BUILD_LOG_FATAL, __VA_ARGS__)
+
+// start of optly.h (https://github.com/strongleong/optly)
+#define OPTLY_MAX_POSITIONALS    64
+#define OPTLY_FLAG_BUFFER_LENGTH 256
+#define OPTLY_MAX_ERRORS         32
+#define OPTLY_HELP_SHORT_FLAG    "-h"
+#define OPTLY_NO_EXIT
 #define OPTLY_GEN_HELP_FLAG
-#define OPTLY_GEN_HELP_COMMAND
-#define OPTLY_IMPLEMENTATION
-#include "./thirdparty/optly.h"
+#define OPTLY_LOG(level, ...) build_log(BUILD_LOG_##level, __VA_ARGS__)
 
-#define PATH_MAX_LEN 4096
-#define CMD_MAX_ARGV 64
-#define CMD_MAX_LINE 1024
+typedef enum OptlyFlagType {
+  OPTLY_TYPE_BOOL,
+  OPTLY_TYPE_CHAR,
+  OPTLY_TYPE_STRING,
+  OPTLY_TYPE_INT8,
+  OPTLY_TYPE_INT16,
+  OPTLY_TYPE_INT32,
+  OPTLY_TYPE_INT64,
+  OPTLY_TYPE_UINT8,
+  OPTLY_TYPE_UINT16,
+  OPTLY_TYPE_UINT32,
+  OPTLY_TYPE_UINT64,
+  OPTLY_TYPE_FLOAT,
+  OPTLY_TYPE_DOUBLE,
+  OPTLY_TYPE_ENUM,
+} OptlyFlagType;
 
-// NOTE: strum is the reference .tspec runner, but the format is not tied to
-// it. --tspec-runner exists so a second implementation can be dropped in
-// without touching this file.
-#define DEFAULT_TSPEC_RUNNER "strum"
-#define STRUM_HOMEPAGE       "https://github.com/Strongleong/Strum"
+typedef union OptlyFlagValue {
+  bool as_bool;
 
-static OptlyCommand command = {
-  "build",
-  NULL,
-  .flags = optly_flags(
-    optly_flag_bool("debug", 'd', "Compile with debug flags"),
-    optly_flag_bool("silent", 's', "Compile without unnececary output"),
-    optly_flag_string("outdir", 'o', "Set output dir", .value.as_string = "." PATH_SEP "out" PATH_SEP),
-    optly_flag_string("c-compiler", 'c', "Set which C compier to use", .value.as_string = "clang"),
-    optly_flag_string("cpp-compiler", 'x', "Set which C++ compier to use", .value.as_string = "clang++"),
-    optly_flag_bool("dry-run", 'r', "Do not compile but show compile commands"),
-    optly_flag_bool("thread-sanitizer", 'T', "Compile with thread sanitizer instead of address sanitizer")
-  ),
-  .commands = optly_commands(
-    optly_command(
-      "tests",
-      "Run the .tspec test suite",
-      .flags = optly_flags(
-        optly_flag_string("tspec-runner", 't', "Executable used to run .tspec files", .value.as_string = DEFAULT_TSPEC_RUNNER)
-      ),
-      .positionals = optly_positionals(
-        optly_positional("target", "Passed through to the runner", .min = 0, .max = 0)
-      )
-    )
-  ),
-};
+  char   as_char;
+  char  *as_string;
+  char **as_enum;
 
-static Logcie_LogLevel stdout_sink_log_level = LOGCIE_LEVEL_INFO;
+  int8_t  as_int8;
+  int16_t as_int16;
+  int32_t as_int32;
+  int64_t as_int64;
 
-uint8_t stdout_sink_filter(const void *data, Logcie_Log *log) {
-  (void)data;
+  uint8_t  as_uint8;
+  uint16_t as_uint16;
+  uint32_t as_uint32;
+  uint64_t as_uint64;
 
-  if (!log->module || strcmp(log->module, "build") != 0) {
-    return false;
-  }
-
-  return logcie_filter_level_min_fn((void *)stdout_sink_log_level, log);
-}
-
-static Logcie_Sink stdout_sink = {
-  .formatter = {logcie_token_formatter, LOGCIE_COLOR_GRAY "[$M]$r $c$L$r:$m"},
-  .writer    = {logcie_file_writer, logcie_file_flush, NULL},
-  .filter    = {stdout_sink_filter, NULL}
-};
-
-static Logcie_Sink optly_sink = {
-  .formatter = {logcie_token_formatter, LOGCIE_COLOR_GRAY "[$M]$r $c$L$r:$m"},
-  .writer    = {logcie_file_writer, logcie_file_flush, NULL},
-  .filter    = logcie_filter_and(
-    logcie_filter_module_eq("optly"),
-    logcie_filter_level_min(LOGCIE_LEVEL_INFO)
-  )
-};
-
-void setup_logcie(void) {
-  stdout_sink.writer.data = stdout;
-  optly_sink.writer.data  = stdout;
-
-  // NOTE: the built-in sink is an ordinary sink and stays registered unless it
-  // is removed. Leaving it in would print every line twice, once in its own
-  // format and once in ours.
-  logcie_remove_sink(logcie_get_default_sink());
-
-  logcie_add_sink(&stdout_sink);
-  logcie_add_sink(&optly_sink);
-
-  LOGCIE_INFO("Build system started...");
-}
+  float  as_float;
+  double as_double;
+} OptlyFlagValue;
 
 typedef struct {
-  char  path[PATH_MAX_LEN];
+  char *fullname;
+  char  shortname;
+  char *description;
+
+  bool required;
+  bool present;
+
+  OptlyFlagValue value;
+  OptlyFlagType  type;
+} OptlyFlag;
+
+typedef struct {
   char *name;
-} WalkEntry;
+  char *description;
 
-static bool walk_dir(const char *dir, bool (*cb)(const WalkEntry *entry, void *user), void *user) {
-#ifdef _WIN32
-  WIN32_FIND_DATA fd;
-  HANDLE          hFind;
-  char            search[PATH_MAX_LEN];
-  snprintf(search, sizeof(search), "%s\\*", dir);
+  size_t min;
+  size_t max;
 
-  hFind = FindFirstFile(search, &fd);
-  if (hFind == INVALID_HANDLE_VALUE) {
-    return false;
+  char  *values[OPTLY_MAX_POSITIONALS];
+  size_t count;
+} OptlyPositional;
+
+typedef struct OptlyCommand OptlyCommand;
+
+struct OptlyCommand {
+  char *name;
+  char *description;
+
+  OptlyFlag       *flags;
+  OptlyCommand    *commands;
+  OptlyPositional *positionals;
+
+  OptlyCommand *next_command;
+};
+
+typedef enum OptlyErrorKind {
+  OPTLY_OK = 0,
+  OPTLY_ERR_UNKNOWN_FLAG,
+  OPTLY_ERR_UNKNOWN_COMMAND,
+  OPTLY_ERR_MISSING_VALUE,
+  OPTLY_ERR_INVALID_VALUE,
+  OPTLY_ERR_MISSING_REQUIRED,
+  OPTLY_ERR_POSITIONAL_TOO_FEW,
+  OPTLY_ERR_POSITIONAL_TOO_MANY,
+  OPTLY_ERR_DUPLICATE_VARIADIC,
+  OPTLY_ERR_BATCH_NON_BOOL,
+  Count_OptlyError
+} OptlyErrorKind;
+
+typedef struct OptlyError {
+  OptlyErrorKind kind;
+  const char    *arg;
+} OptlyError;
+
+typedef struct OptlyErrors {
+  OptlyError items[OPTLY_MAX_ERRORS];
+  size_t     count;
+} OptlyErrors;
+
+#define OPTLY_NULL_FLAG       {.fullname = NULL, .shortname = 0, .value = {.as_int64 = 0}, .type = 0}
+#define OPTLY_NULL_COMMAND    {.name = NULL, .flags = NULL}
+#define OPTLY_NULL_POSITIONAL {.name = NULL}
+// NOTE: Forcing designated initializer for automatically zero-initializing missing fields
+#define optly_flag(name, ...) \
+  {                           \
+    .fullname = (name),       \
+    __VA_ARGS__,              \
+    .present = false          \
   }
 
-  do {
-    if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
-      continue;
-    }
+#define optly_command(namme, ...) \
+  {                               \
+    .name = (namme),              \
+    __VA_ARGS__                   \
+  }
 
-    WalkEntry entry;
-    snprintf(entry.path, sizeof(entry.path), "%s\\%s", dir, fd.cFileName);
-    entry.name = entry.path + strlen(dir) + 1;  // skip the dir part + '\'
+#define optly_flags(...)         \
+  (OptlyFlag[]) {                \
+    __VA_ARGS__, OPTLY_NULL_FLAG \
+  }
+#define optly_commands(...)         \
+  (OptlyCommand[]) {                \
+    __VA_ARGS__, OPTLY_NULL_COMMAND \
+  }
 
-    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-      if (!walk_dir(entry.path, cb, user)) {
-        FindClose(hFind);
-        return false;
-      }
+#define optly_positional(namme, ...) \
+  {                                  \
+    .name = (namme),                 \
+    __VA_ARGS__                      \
+  }
+#define optly_positionals(...)         \
+  (OptlyPositional[]) {                \
+    __VA_ARGS__, OPTLY_NULL_POSITIONAL \
+  }
 
-      continue;
-    }
+#define optly_flag_bool(name, ...)   optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_BOOL)
+#define optly_flag_char(name, ...)   optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_CHAR)
+#define optly_flag_string(name, ...) optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_STRING)
+#define optly_flag_int8(name, ...)   optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_INT8)
+#define optly_flag_int16(name, ...)  optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_INT16)
+#define optly_flag_int32(name, ...)  optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_INT32)
+#define optly_flag_int64(name, ...)  optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_INT64)
+#define optly_flag_uint8(name, ...)  optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_UINT8)
+#define optly_flag_uint16(name, ...) optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_UINT16)
+#define optly_flag_uint32(name, ...) optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_UINT32)
+#define optly_flag_uint64(name, ...) optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_UINT64)
+#define optly_flag_float(name, ...)  optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_FLOAT)
+#define optly_flag_double(name, ...) optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_DOUBLE)
+#define optly_flag_enum(name, ...)   optly_flag(name, __VA_ARGS__, .type = OPTLY_TYPE_ENUM)
 
-    if (!cb(&entry, user)) {
-      FindClose(hFind);
-      return false;
-    }
-  } while (FindNextFile(hFind, &fd));
+#define optly_enum_values(default, ...) \
+  .value.as_enum = (char *[]) {         \
+    default, __VA_ARGS__, NULL          \
+  }
+static inline bool optly_is_flag_null(const OptlyFlag *flag) {
+  return flag == NULL || (flag->fullname == NULL && flag->shortname == 0);
+}
 
-  FindClose(hFind);
-  return true;
+static inline bool optly_is_command_null(const OptlyCommand *cmd) {
+  return cmd == NULL || cmd->name == NULL;
+}
+
+#define SHIFT_ARG(argv, argc) (++(argv), --(argc))
+
+static void optly_push_error(OptlyErrors *errs, OptlyErrorKind err, const char *arg) {
+  if (!errs) {
+    return;
+  }
+
+  if (errs->count < OPTLY_MAX_ERRORS) {
+    errs->items[errs->count++] = (OptlyError){err, arg};
+  }
+}
+
+#ifdef OPTLY_NO_EXIT
+#define OPTLY_EXIT(errs, code)
 #else
-  DIR *d = opendir(dir);
+#define OPTLY_EXIT(errs, code) \
+  do { exit(code); } while (0)
+#endif
+static bool optly_has_flags(OptlyCommand *cmd) {
+  return cmd && cmd->flags && !optly_is_flag_null(cmd->flags);
+}
 
-  if (!d) {
-    return false;
+static bool optly_has_commands(OptlyCommand *cmd) {
+  return cmd && cmd->commands && !optly_is_command_null(cmd->commands);
+}
+
+static bool optly_has_positionals(OptlyCommand *cmd) {
+  return cmd && cmd->positionals && cmd->positionals->name;
+}
+
+static void optly_usage_positionals_signature(OptlyPositional *pos) {
+  if (!pos) return;
+
+  for (; pos->name; pos++) {
+    bool required = pos->min > 0;
+    bool variadic = pos->max == 0 || pos->max > 1;
+
+    if (required)
+      fprintf(stderr, " <%s%s>", pos->name, variadic ? "..." : "");
+    else
+      fprintf(stderr, " [%s%s]", pos->name, variadic ? "..." : "");
+  }
+}
+
+static void optly_usage_signature(OptlyCommand *cmd) {
+  fprintf(stderr, "Usage: %s", cmd->name);
+
+  if (optly_has_flags(cmd))
+    fprintf(stderr, " [FLAGS]");
+
+  if (optly_has_positionals(cmd))
+    optly_usage_positionals_signature(cmd->positionals);
+
+  if (optly_has_commands(cmd))
+    fprintf(stderr, " <COMMAND>");
+
+  fprintf(stderr, "\n");
+}
+
+static const uint8_t type_name_pad = 8;
+
+static const char *optly_flag_type_name(OptlyFlagType type) {
+  switch (type) {
+    case OPTLY_TYPE_BOOL:   return "";
+    case OPTLY_TYPE_CHAR:   return "<char>";
+    case OPTLY_TYPE_STRING: return "<str>";
+    case OPTLY_TYPE_INT8:   return "<i8>";
+    case OPTLY_TYPE_INT16:  return "<i16>";
+    case OPTLY_TYPE_INT32:  return "<i32>";
+    case OPTLY_TYPE_INT64:  return "<i64>";
+    case OPTLY_TYPE_UINT8:  return "<u8>";
+    case OPTLY_TYPE_UINT16: return "<u16>";
+    case OPTLY_TYPE_UINT32: return "<u32>";
+    case OPTLY_TYPE_UINT64: return "<u64>";
+    case OPTLY_TYPE_FLOAT:  return "<float>";
+    case OPTLY_TYPE_DOUBLE: return "<double>";
+    case OPTLY_TYPE_ENUM:   return "<enum>";
   }
 
-  struct dirent *e;
+  return "";
+}
 
-  while ((e = readdir(d)) != NULL) {
-    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
-      continue;
+static size_t optly_flag_print_width(OptlyFlag *flags) {
+  size_t max = 0;
+
+  for (OptlyFlag *flag = flags; !optly_is_flag_null(flag); flag++) {
+    size_t len = 0;
+
+    if (flag->shortname) {
+      len += 2;
     }
 
-    WalkEntry entry;
-    snprintf(entry.path, sizeof(entry.path), "%s/%s", dir, e->d_name);
-    entry.name = entry.path + strlen(dir) + 1;
-
-    struct stat st;
-    if (stat(entry.path, &st) == -1) {
-      continue;
+    if (flag->fullname) {
+      len += strlen(flag->fullname) + 3;
     }
 
-    // NOTE: a directory is descended into and never also handed to the
-    // callback. Doing both would try to compile a directory named foo.c.
-    if (S_ISDIR(st.st_mode)) {
-      if (!walk_dir(entry.path, cb, user)) {
-        closedir(d);
-        return false;
-      }
-
-      continue;
-    }
-
-    if (!cb(&entry, user)) {
-      closedir(d);
-      return false;
+    if (len > max) {
+      max = len;
     }
   }
-  closedir(d);
-  return true;
+
+  return max;
+}
+
+static void optly_print_default_value(OptlyFlag *flag) {
+  if (flag->type == OPTLY_TYPE_BOOL) return;
+
+  fprintf(stderr, " (default: ");
+
+  switch (flag->type) {
+    case OPTLY_TYPE_CHAR:   fprintf(stderr, "%c", flag->value.as_char); break;
+    case OPTLY_TYPE_STRING: fprintf(stderr, "%s", flag->value.as_string); break;
+    case OPTLY_TYPE_INT8:   fprintf(stderr, "%d", flag->value.as_int8); break;
+    case OPTLY_TYPE_INT16:  fprintf(stderr, "%d", flag->value.as_int16); break;
+    case OPTLY_TYPE_INT32:  fprintf(stderr, "%d", flag->value.as_int32); break;
+    case OPTLY_TYPE_INT64:  fprintf(stderr, "%lld", (long long)flag->value.as_int64); break;
+    case OPTLY_TYPE_UINT8:  fprintf(stderr, "%u", flag->value.as_uint8); break;
+    case OPTLY_TYPE_UINT16: fprintf(stderr, "%u", flag->value.as_uint16); break;
+    case OPTLY_TYPE_UINT32: fprintf(stderr, "%u", flag->value.as_uint32); break;
+    case OPTLY_TYPE_UINT64: fprintf(stderr, "%llu", (unsigned long long)flag->value.as_uint64); break;
+    case OPTLY_TYPE_FLOAT:  fprintf(stderr, "%f", flag->value.as_float); break;
+    case OPTLY_TYPE_DOUBLE: fprintf(stderr, "%f", flag->value.as_double); break;
+    default:                break;
+  }
+
+  fprintf(stderr, ")");
+}
+
+static size_t optly_command_print_width(OptlyCommand *commands) {
+  size_t max = 0;
+
+  for (OptlyCommand *cmd = commands; !optly_is_command_null(cmd); cmd++) {
+    size_t len = strlen(cmd->name);
+
+    if (len > max) {
+      max = len;
+    }
+  }
+
+  return max;
+}
+
+static void optly_usage_commands_list(OptlyCommand *commands) {
+  if (!commands) return;
+
+  fprintf(stderr, "\nCOMMANDS\n");
+  size_t pad = optly_command_print_width(commands);
+
+  for (OptlyCommand *cmd = commands; !optly_is_command_null(cmd); cmd++) {
+    fprintf(stderr, "  %-*s  %s\n", (int)pad, cmd->name, cmd->description ? cmd->description : "");
+  }
+
+#ifdef OPTLY_GEN_HELP_COMMAND
+  fprintf(stderr, "  %-*s  %s\n", (int)pad, "help", "Show help for command");
+#endif
+
+#ifdef OPTLY_GEN_VERSION_COMMAND
+  fprintf(stderr, "  %-*s  %s\n", (int)pad, "version", "Show app version");
 #endif
 }
 
-#define UNUSED(value) (void)(value)
-#define TODO(message)                                                  \
-  do {                                                                 \
-    fprintf(stderr, "%s:%d: TODO: %s\n", __FILE__, __LINE__, message); \
-    abort();                                                           \
-  } while (0)
+static void optly_usage_flags(OptlyFlag *flags) {
+  if (!flags) return;
 
-#define UNREACHABLE(message)                                                  \
-  do {                                                                        \
-    fprintf(stderr, "%s:%d: UNREACHABLE: %s\n", __FILE__, __LINE__, message); \
-    abort();                                                                  \
-  } while (0)
+  fprintf(stderr, "\nFLAGS\n");
 
-pid_t start_process(char *const argv[]) {
-#ifdef _WIN32
-  intptr_t result = _spawnvp(_P_NOWAIT, argv[0], (const char *const *)argv);
+  size_t pad = optly_flag_print_width(flags);
 
-  if (result == -1) {
-    LOGCIE_ERROR("Failed to spawn process %s: %s", argv[0], strerror(errno));
-  }
+  for (OptlyFlag *flag = flags; !optly_is_flag_null(flag); flag++) {
+    char buf[OPTLY_FLAG_BUFFER_LENGTH + 16];
 
-  return result;
-#else
-  pid_t cpid = fork();
+    // const char *type = optly_flag_type_name(flag->type);
+    char type_buf[OPTLY_FLAG_BUFFER_LENGTH];
 
-  if (cpid < 0) {
-    LOGCIE_ERROR("Could not fork child proces: %s", strerror(errno));
-    return -1;
-  }
+    if (flag->type == OPTLY_TYPE_ENUM && flag->value.as_enum) {
+      char **vals = flag->value.as_enum;
 
-  if (cpid > 0) {
-    return cpid;
-  }
+      size_t offset = 0;
+      offset += snprintf(type_buf + offset, sizeof(type_buf) - offset, "[");
 
-  if (execvp(argv[0], argv) < 0) {
-    fprintf(stderr, "Could not exec child process for %s: %s\n", argv[0], strerror(errno));
-    exit(1);
-  }
-
-  UNREACHABLE("run_cmd");
-#endif
-  return -1;
-}
-
-bool wait_cmd(intptr_t pid) {
-  if (pid == -1) return false;
-
-#ifdef _WIN32
-  HANDLE hProcess = (HANDLE)pid;
-  DWORD  result   = WaitForSingleObject(hProcess, INFINITE);
-
-  if (result == WAIT_FAILED) {
-    LOGCIE_ERROR("Could not wait on child process");
-    return false;
-  }
-
-  DWORD exit_status;
-
-  if (!GetExitCodeProcess(hProcess, &exit_status)) {
-    LOGCIE_ERROR("Could not get process exit code");
-    return false;
-  }
-
-  if (exit_status != 0) {
-    LOGCIE_ERROR("Command exited with exit code %lu", exit_status);
-    return false;
-  }
-
-  CloseHandle(hProcess);
-#else
-  while (true) {
-    int wstatus = 0;
-
-    if (waitpid(pid, &wstatus, 0) < 0) {
-      LOGCIE_ERROR("Could not wait on command (pid: %ld): %s", (long)pid, strerror(errno));
-      return false;
-    }
-
-    if (WIFEXITED(wstatus)) {
-      int exit_code = WEXITSTATUS(wstatus);
-
-      if (exit_code != 0) {
-        LOGCIE_ERROR("Command exited with exit code %d", exit_code);
-        return false;
+      for (char **v = vals + 1; *v; v++) {
+        offset += snprintf(type_buf + offset, sizeof(type_buf) - offset, "%s", *v);
+        if (*(v + 1)) {
+          offset += snprintf(type_buf + offset, sizeof(type_buf) - offset, "|");
+        }
       }
 
+      snprintf(type_buf + offset, sizeof(type_buf) - offset, "]");
+    } else {
+      snprintf(type_buf, sizeof(type_buf), "%s", optly_flag_type_name(flag->type));
+    }
+
+    const char *type = type_buf;
+
+    if (flag->shortname && flag->fullname) {
+      snprintf(buf, sizeof(buf), "-%c --%s %s", flag->shortname, flag->fullname, type);
+    } else if (flag->fullname) {
+      snprintf(buf, sizeof(buf), "--%s %s", flag->fullname, type);
+    } else {
+      snprintf(buf, sizeof(buf), "-%c %s", flag->shortname, type);
+    }
+
+    fprintf(stderr, "  %-*s  %s", (int)pad + type_name_pad, buf, flag->description ? flag->description : "");
+
+    if (flag->required) {
+      fprintf(stderr, " (required)");
+    } else if (flag->type == OPTLY_TYPE_ENUM && flag->value.as_enum) {
+      if (flag->value.as_enum[0]) {
+        fprintf(stderr, " (default: %s)", flag->value.as_enum[0]);
+      }
+    } else if (flag->value.as_string != NULL) {
+      optly_print_default_value(flag);
+    }
+
+    fprintf(stderr, "\n");
+  }
+
+#ifdef OPTLY_GEN_HELP_FLAG
+  fprintf(stderr, "\n  %-*s  Show this message\n", (int)pad + type_name_pad, OPTLY_HELP_SHORT_FLAG " --help");
+#endif
+
+#ifdef OPTLY_GEN_VERSION_FLAG
+  fprintf(stderr, "  %-*s  Show version\n", (int)pad + type_name_pad, OPTLY_VERSION_SHORT_FLAG " --version");
+#endif
+}
+
+static void optly_usage_positionals(OptlyPositional *pos) {
+  if (!pos) return;
+
+  fprintf(stderr, "\nPOSITIONAL ARGUMENTS\n");
+
+  for (; pos->name; pos++) {
+    if (pos->max == 0) {
+      fprintf(stderr, "  %s  (%zu.. values)\n", pos->name, pos->min);
+    } else {
+      fprintf(stderr, "  %s  (%zu..%zu values)\n", pos->name, pos->min, pos->max);
+    }
+  }
+}
+
+static void optly_usage(OptlyCommand *command) {
+  if (command->description) {
+    fprintf(stderr, "%s\n\n", command->description);
+  }
+
+  optly_usage_signature(command);
+
+  optly_usage_commands_list(command->commands);
+  optly_usage_positionals(command->positionals);
+  optly_usage_flags(command->flags);
+
+#ifdef OPTLY_GET_HELP_COMMAND
+  fprintf(stderr, "\nRun '%s help <command>' for more information.\n", command->name);
+#endif
+}
+static bool optly_flag_matches(const char *arg, const OptlyFlag *flag) {
+  bool is_short = arg[1] != '-';
+
+  return (!is_short && strcmp(arg + 2, flag->fullname) == 0) ||
+         (is_short && (arg[1] == flag->shortname));
+}
+
+/**
+ * Find a flag by argument.
+ */
+static OptlyFlag *optly_find_flag(const char *arg, OptlyFlag *flags) {
+  for (OptlyFlag *f = flags; !optly_is_flag_null(f); f++) {
+    if (optly_flag_matches(arg, f)) {
+      return f;
+    }
+  }
+
+  return NULL;
+}
+
+static void optly_flag_set_value(OptlyFlag *flag, char *value, OptlyErrors *errs) {
+  assert(flag);
+
+  if (flag->type != OPTLY_TYPE_BOOL && !value) {
+    OPTLY_LOG(FATAL, "Flag --%s requires value", flag->fullname);
+    optly_push_error(errs, OPTLY_ERR_MISSING_VALUE, flag->fullname);
+    return;
+  }
+
+  if (flag->type != OPTLY_TYPE_ENUM) {
+    flag->value.as_int64 = 0;
+  }
+
+  char *end = "";
+
+  switch (flag->type) {
+    case OPTLY_TYPE_CHAR:   flag->value.as_char = *value; break;
+    case OPTLY_TYPE_STRING: flag->value.as_string = value; break;
+    case OPTLY_TYPE_INT8:   flag->value.as_int8 = strtoll(value, &end, 10); break;
+    case OPTLY_TYPE_INT16:  flag->value.as_int16 = strtoll(value, &end, 10); break;
+    case OPTLY_TYPE_INT32:  flag->value.as_int32 = strtoll(value, &end, 10); break;
+    case OPTLY_TYPE_INT64:  flag->value.as_int64 = strtoll(value, &end, 10); break;
+    case OPTLY_TYPE_UINT8:  flag->value.as_uint8 = strtoull(value, &end, 10); break;
+    case OPTLY_TYPE_UINT16: flag->value.as_uint16 = strtoull(value, &end, 10); break;
+    case OPTLY_TYPE_UINT32: flag->value.as_uint32 = strtoull(value, &end, 10); break;
+    case OPTLY_TYPE_UINT64: flag->value.as_uint64 = strtoull(value, &end, 10); break;
+    case OPTLY_TYPE_FLOAT:  flag->value.as_float = strtof(value, &end); break;
+    case OPTLY_TYPE_DOUBLE: flag->value.as_double = strtod(value, &end); break;
+    case OPTLY_TYPE_BOOL:   flag->value.as_bool = true; break;
+    case OPTLY_TYPE_ENUM:   {
+      char **vals  = flag->value.as_enum;
+      bool   valid = false;
+
+      for (char **v = vals + 1; *v; v++) {
+        if (strcmp(*v, value) == 0) {
+          valid = true;
+          break;
+        }
+      }
+
+      if (!valid) {
+        OPTLY_LOG(ERROR, "Invalid enum value '%s' for --%s", value, flag->fullname);
+        optly_push_error(errs, OPTLY_ERR_INVALID_VALUE, value);
+        return;
+      }
+
+      flag->value.as_enum[0] = value;
+      break;
+    }
+  }
+
+  if (*end != '\0') {
+    OPTLY_LOG(ERROR, "Argument '%s' is not a number (%s)", flag->fullname, value);
+    optly_push_error(errs, OPTLY_ERR_INVALID_VALUE, value);
+    return;
+  }
+
+  flag->present = true;
+}
+inline static bool optly_is_help_flag(char *arg) {
+  return strcmp(arg, "--help") == 0 ||
+         strcmp(arg, OPTLY_HELP_SHORT_FLAG) == 0 ||
+         (strlen(arg) > 2 &&
+          arg[0] == '-' &&
+          arg[1] != '-' &&
+          strchr(arg, OPTLY_HELP_SHORT_FLAG[1]) != NULL);
+}
+static void optly_parse_batch_flags(char ***argv_ptr, int *argc_ptr, OptlyFlag *flags, OptlyErrors *errs) {
+  char **argv = *argv_ptr;
+  int    argc = *argc_ptr;
+  char  *arg  = *argv;
+
+  if (strchr(arg, '=') != NULL) {
+    return;
+  }
+
+  for (char *c = &arg[1]; *c; c++) {
+    char sarg[3];
+    snprintf(sarg, sizeof(sarg), "-%c", *c);
+
+    OptlyFlag *flag = optly_find_flag(sarg, flags);
+
+    if (!flag) {
+      OPTLY_LOG(WARN, "Unknown short flag: %s", sarg);
+      optly_push_error(errs, OPTLY_ERR_UNKNOWN_FLAG, sarg);
+
+      continue;
+    }
+
+    if (flag->type != OPTLY_TYPE_BOOL) {
+      if (c[1] != '\0') {
+        OPTLY_LOG(WARN, "cannot batch non-boolean flags (invalid flag in %s)", sarg);
+        optly_push_error(errs, OPTLY_ERR_BATCH_NON_BOOL, &flag->shortname);
+        continue;
+      }
+
+      if (argc <= 1) {
+        OPTLY_LOG(WARN, "No value for flag %s", sarg);
+        optly_push_error(errs, OPTLY_ERR_MISSING_VALUE, flag->fullname);
+        break;
+      }
+
+      SHIFT_ARG(argv, argc);
+      optly_flag_set_value(flag, *argv, errs);
       break;
     }
 
-    if (WIFSIGNALED(wstatus)) {
-      LOGCIE_ERROR("Command process was terminated by signal %d", WTERMSIG(wstatus));
-      return false;
+    flag->value.as_bool = true;
+    flag->present       = true;
+  }
+
+  *argv_ptr = argv;
+  *argc_ptr = argc;
+}
+static void optly_parse_long_flags(char ***argv_ptr, int *argc_ptr, OptlyFlag *flags, OptlyErrors *errs) {
+  char **argv = *argv_ptr;
+  int    argc = *argc_ptr;
+
+  if (!argv || argc <= 0 || !*argv) {
+    return;
+  }
+
+  char *arg = *argv;
+
+  char *value = NULL;
+  char *eq    = strchr(arg, '=');
+  char  tmp[OPTLY_FLAG_BUFFER_LENGTH];
+
+  if (eq) {
+    size_t len = strlen(arg);
+
+    if (len >= sizeof(tmp)) {
+      len = sizeof(tmp) - 1;
     }
+
+    memcpy(tmp, arg, len);
+
+    tmp[len]  = '\0';
+    char *eq2 = strchr(tmp, '=');
+
+    // NOTE: a flag name longer than the buffer is truncated before its '=',
+    // so the copy may not contain one even though the argument did.
+    if (!eq2) {
+      OPTLY_LOG(WARN, "Unknown flag: %s", *argv);
+      optly_push_error(errs, OPTLY_ERR_UNKNOWN_FLAG, *argv);
+      return;
+    }
+
+    *eq2 = '\0';
+
+    arg   = tmp;
+    value = eq + 1;
+  }
+
+  OptlyFlag *flag = optly_find_flag(arg, flags);
+
+  if (!flag) {
+    OPTLY_LOG(WARN, "Unknown flag: %s", arg);
+    // NOTE: We can't save arg for later because it can point to local tmp (if arg was in form --flag=value)
+    optly_push_error(errs, OPTLY_ERR_UNKNOWN_FLAG, *argv);
+    return;
+  }
+
+  flag->present = true;
+
+  if (!value && flag->type != OPTLY_TYPE_BOOL && argv[1] && argv[1][0] != '-') {
+    value = argv[1];
+    SHIFT_ARG(argv, argc);
+  }
+
+  optly_flag_set_value(flag, value, errs);
+
+  *argv_ptr = argv;
+  *argc_ptr = argc;
+}
+
+/**
+ * Parse flags from argv.
+ */
+static void optly_parse_flags(char ***argv_ptr, int *argc_ptr, OptlyFlag *flags, OptlyErrors *errs) {
+  char **argv = *argv_ptr;
+  int    argc = *argc_ptr;
+
+  if (!argv || argc <= 0 || !*argv) {
+    return;
+  }
+
+  char *arg = *argv;
+
+  bool is_batch_short = (arg[0] == '-' && arg[1] != '-' && strlen(arg) > 2) && arg[2] != '=';
+
+  if (is_batch_short) {
+    optly_parse_batch_flags(argv_ptr, argc_ptr, flags, errs);
+  } else {
+    optly_parse_long_flags(argv_ptr, argc_ptr, flags, errs);
+  }
+}
+static OptlyCommand *optly_parse_command(const char *arg, OptlyCommand *commands) {
+  for (OptlyCommand *cmd = commands; !optly_is_command_null(cmd); cmd++) {
+    if (strcmp(arg, cmd->name) == 0) {
+      return cmd;
+    }
+  }
+
+  return NULL;
+}
+
+static void optly_push_positional(OptlyCommand *cmd, char *value) {
+  if (!cmd->positionals) return;
+  size_t pos_count = 0;
+
+  for (OptlyPositional *p = cmd->positionals; p->name; p++) {
+    pos_count++;
+
+    // Ensure at least 1 arg in optioanl positional
+    size_t min = p->min == 0 ? 1 : p->min;
+
+    if (p->count < min) {
+      p->values[p->count++] = value;
+      return;
+    }
+  }
+
+  OptlyPositional *last_p         = &cmd->positionals[pos_count - 1];
+  last_p->values[last_p->count++] = value;
+
+  for (size_t i = pos_count - 1; i > 1; i--) {
+    OptlyPositional *p      = &cmd->positionals[i];
+    OptlyPositional *p_prev = &cmd->positionals[i - 1];
+
+    if (p->count > p->max && p->max != 0) {
+      p_prev->values[p_prev->count++] = p->values[0];
+
+      for (size_t i = 0; i < p->count - 1; i++) {
+        p->values[i] = p->values[i + 1];
+      }
+
+      p->count--;
+    }
+  }
+}
+
+static void optly_validate_flags(OptlyCommand *cmd, OptlyErrors *errs) {
+  for (OptlyFlag *flag = cmd->flags; !optly_is_flag_null(flag); flag++) {
+    if (flag->required && !flag->present) {
+      OPTLY_LOG(ERROR, "Required flag '--%s' is not present", flag->fullname);
+      optly_push_error(errs, OPTLY_ERR_MISSING_REQUIRED, flag->fullname);
+    }
+  }
+}
+
+static void optly_validate_positionals(OptlyCommand *cmd, OptlyErrors *errs) {
+  if (!cmd->positionals) {
+    return;
+  }
+
+  bool infinite_found = false;
+
+  for (OptlyPositional *pos = cmd->positionals; pos->name; pos++) {
+    if (pos->max == 0) {
+      if (infinite_found) {
+        OPTLY_LOG(FATAL, "Positional '%s' allows infinite values, but another variadic positional already exists", pos->name);
+        optly_push_error(errs, OPTLY_ERR_DUPLICATE_VARIADIC, pos->name);
+        OPTLY_EXIT(&errs, OPTLY_ERR_DUPLICATE_VARIADIC);
+      }
+
+      infinite_found = true;
+    }
+
+    if (pos->count < pos->min) {
+      OPTLY_LOG(ERROR, "Not enough values for positional '%s'", pos->name);
+      optly_push_error(errs, OPTLY_ERR_POSITIONAL_TOO_FEW, pos->name);
+    }
+
+    if (pos->max != 0 && pos->count > pos->max) {
+      OPTLY_LOG(ERROR, "Too many values for positional '%s'", pos->name);
+      optly_push_error(errs, OPTLY_ERR_POSITIONAL_TOO_MANY, pos->name);
+    }
+  }
+}
+static bool optly_is_command(OptlyCommand *command, const char *name) {
+  return command && strcmp(command->name, name) == 0;
+}
+
+const OptlyFlag *optly_get_flag(const OptlyFlag *flags, const char *name) {
+  for (const OptlyFlag *flag = flags; !optly_is_flag_null(flag); flag++) {
+    if (strcmp(flag->fullname, name) == 0) {
+      return flag;
+    }
+  }
+
+  return NULL;
+}
+
+static bool optly_flag_value_bool(const OptlyCommand *command, const char *name) {
+  const OptlyFlag *flag = optly_get_flag(command->flags, name);
+  return flag ? flag->value.as_bool : false;
+}
+static char *optly_flag_value_string(const OptlyCommand *command, const char *name) {
+  const OptlyFlag *flag = optly_get_flag(command->flags, name);
+  return flag ? flag->value.as_string : "";
+}
+static OptlyPositional *optly_get_positional(OptlyCommand *command, const char *name) {
+  for (OptlyPositional *p = command->positionals; p->name; p++) {
+    if (strcmp(p->name, name) == 0) {
+      return p;
+    }
+  }
+
+  return NULL;
+}
+static OptlyErrors optly_parse_args(int argc, char *argv[], OptlyCommand *main_cmd) {
+  assert(argc > 0);
+  OptlyErrors errs = {0};
+
+  if (main_cmd->name == NULL) {
+    main_cmd->name = argv[0];
+  }
+
+  OptlyCommand *current_cmd     = main_cmd;
+  bool          positional_only = false;
+
+  SHIFT_ARG(argv, argc);
+
+  while (argc > 0) {
+    char *arg = *argv;
+
+    if (!arg) {
+      break;
+    }
+
+#ifdef OPTLY_GEN_HELP_FLAG
+    if (optly_is_help_flag(arg)) {
+      optly_usage(current_cmd);
+      exit(0);
+    }
+#endif
+
+#ifdef OPTLY_GEN_VERSION_FLAG
+    if (optly_is_version_flag(arg)) {
+      fprintf(stderr, "%s: %s\n", main_cmd->name, version);
+      exit(0);
+    }
+#endif
+
+    if (positional_only) {
+      optly_push_positional(current_cmd, arg);
+      SHIFT_ARG(argv, argc);
+      continue;
+    }
+
+    if (strcmp(arg, "--") == 0) {
+      positional_only = true;
+      SHIFT_ARG(argv, argc);
+      continue;
+    }
+
+    if (arg[0] == '-') {
+      if (current_cmd->flags) {
+        optly_parse_flags(&argv, &argc, current_cmd->flags, &errs);
+      } else {
+        // '--flag' argument is positional if no flags defined
+        optly_push_positional(current_cmd, arg);
+      }
+
+      SHIFT_ARG(argv, argc);
+      continue;
+    }
+
+    OptlyCommand *cmd = optly_parse_command(arg, current_cmd->commands);
+
+#ifdef OPTLY_GEN_HELP_COMMAND
+    if (strcmp(arg, "help") == 0) {
+      SHIFT_ARG(argv, argc);
+
+      OptlyCommand *target = current_cmd;
+
+      if (argc > 0) {
+        OptlyCommand *tmp = optly_parse_command(*argv, current_cmd->commands);
+        if (!tmp) {
+          OPTLY_LOG(ERROR, "Unknown command: %s", *argv);
+          optly_push_error(&errs, OPTLY_ERR_UNKNOWN_COMMAND, *argv);
+          OPTLY_EXIT(&errs, OPTLY_ERR_UNKNOWN_COMMAND);
+        }
+
+        target = tmp;
+      }
+
+      optly_usage(target);
+      exit(0);
+    }
+#endif
+
+#ifdef OPTLY_GEN_VERSION_COMMAND
+    if (strcmp(arg, "version") == 0) {
+      fprintf(stderr, "%s: %s\n", main_cmd->name, version);
+      exit(0);
+    }
+#endif
+
+    if (cmd) {
+      current_cmd->next_command = cmd;
+      current_cmd               = current_cmd->next_command;
+    } else {
+      if (current_cmd->positionals) {
+        optly_push_positional(current_cmd, arg);
+      } else {
+        OPTLY_LOG(ERROR, "Unknown command %s", arg);
+        optly_push_error(&errs, OPTLY_ERR_UNKNOWN_COMMAND, arg);
+      }
+    }
+
+    SHIFT_ARG(argv, argc);
+  }
+
+  for (OptlyCommand *cmd = main_cmd; cmd; cmd = cmd->next_command) {
+    optly_validate_flags(cmd, &errs);
+    optly_validate_positionals(cmd, &errs);
+  }
+
+  current_cmd->next_command = NULL;
+
+#ifndef OPTLY_NO_EXIT
+  if (errs.count > 0) {
+#ifdef OPTLY_USAGE_ON_ERROR
+    optly_usage(current_cmd);
+#endif
+    exit(EXIT_FAILURE);
   }
 #endif
 
-  return true;
+  return errs;
 }
 
-bool run_cmd(char *const argv[]) {
-  // NOTE: the child shares this stdout. Without a flush its output can
-  // overtake anything buffered here but not yet written.
+// end of optly.h
+
+// start of platform-specific code
+#ifdef _WIN32
+#define PATH_SEP          "\\"
+#define EXE_SUFFIX        ".exe"
+#define BUILD_SELF_TEMP   ".\\build.new.exe"
+#define BUILD_SELF_BINARY ".\\build.exe"
+#else
+#define PATH_SEP   "/"
+#define EXE_SUFFIX ""
+#endif
+
+typedef enum FsType {
+  FS_EXISTS,
+  FS_FILE,
+  FS_DIR
+} FsType;
+
+typedef struct DirEntry {
+  char name[BUILD_NAME_MAX];
+  bool dir;
+  bool file;
+} DirEntry;
+
+static bool is_fs(const char *path, FsType type) {
+#ifdef _WIN32
+  DWORD attributes = GetFileAttributesA(path);
+
+  if (attributes == INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+
+  if (type == FS_EXISTS) {
+    return true;
+  }
+
+  if (type == FS_DIR) {
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  }
+
+  return (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+  struct stat st;
+
+  if (stat(path, &st) != 0) {
+    return false;
+  }
+
+  if (type == FS_EXISTS) {
+    return true;
+  }
+
+  if (type == FS_DIR) {
+    return S_ISDIR(st.st_mode);
+  }
+
+  return S_ISREG(st.st_mode);
+#endif
+}
+
+static int make_dir(const char *path) {
+#ifdef _WIN32
+  return _mkdir(path);
+#else
+  return mkdir(path, 0755);
+#endif
+}
+
+static int process_run(char *const argv[]) {
   fflush(stdout);
   fflush(stderr);
 
-  return wait_cmd(start_process(argv));
-}
-
-int dir_exists(const char *path) {
 #ifdef _WIN32
-  DWORD attr = GetFileAttributesA(path);
-  return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY));
+  intptr_t status = _spawnvp(_P_WAIT, argv[0], (const char *const *)argv);
+
+  if (status == -1) {
+    return -1;
+  }
+
+  return (int)status;
 #else
-  struct stat st;
-  return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+  pid_t pid = fork();
+
+  if (pid < 0) {
+    return -1;
+  }
+
+  if (pid == 0) {
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+
+  for (;;) {
+    int   status;
+    pid_t result = waitpid(pid, &status, 0);
+
+    if (result < 0 && errno == EINTR) {
+      continue;
+    }
+
+    if (result < 0) {
+      return -1;
+    }
+
+    if (WIFEXITED(status)) {
+      return WEXITSTATUS(status);
+    }
+
+    if (WIFSIGNALED(status)) {
+      return 128 + WTERMSIG(status);
+    }
+  }
 #endif
 }
 
-size_t cmd_to_string(char *const *cmd, char *str, size_t cap) {
-  size_t len = 0;
-
-  for (char *const *c = cmd; *c; c++) {
-    int written = snprintf(str + len, cap - len, "%s ", *c);
-
-    if (written < 0 || (size_t)written >= cap - len) {
-      break;
-    }
-
-    len += (size_t)written;
-  }
-
-  return len;
-}
-
-static bool is_executable(const char *path) {
+static bool process_exec(const char *path, char **argv) {
 #ifdef _WIN32
-  return _access(path, 0) == 0;
+  argv[0] = (char *)path;
+  _execvp(path, (const char *const *)argv);
 #else
-  return access(path, X_OK) == 0;
+  (void)path;
+  execvp(argv[0], argv);
 #endif
-}
-
-// NOTE: a name containing a separator is taken as written, a bare name is
-// looked up on PATH. That is the rule execvp already follows, so
-// `--tspec-runner strum` and `--tspec-runner ./out/strum` behave the way they
-// would if typed into a shell.
-static bool find_executable(const char *name, char *out, size_t out_cap) {
-  if (strchr(name, PATH_SEP[0]) != NULL) {
-    snprintf(out, out_cap, "%s", name);
-    return is_executable(out);
-  }
-
-  const char *path = getenv("PATH");
-
-  if (!path) {
-    return false;
-  }
-
-  while (*path) {
-    const char *sep = strchr(path, PATH_LIST_SEP);
-    size_t      len = sep ? (size_t)(sep - path) : strlen(path);
-
-    if (len > 0) {
-      snprintf(out, out_cap, "%.*s" PATH_SEP "%s", (int)len, path, name);
-
-      if (is_executable(out)) {
-        return true;
-      }
-    }
-
-    if (!sep) {
-      break;
-    }
-
-    path = sep + 1;
-  }
 
   return false;
 }
 
-static bool run_tests(OptlyCommand *tests) {
-  const char *runner = optly_flag_value_string(tests, "tspec-runner");
-  char        resolved[PATH_MAX_LEN];
+static const char *self_rebuild_output(const char *running_binary) {
+#ifdef _WIN32
+  const char *base  = strrchr(running_binary, '\\');
+  const char *slash = strrchr(running_binary, '/');
 
-  if (!find_executable(runner, resolved, sizeof(resolved))) {
-    LOGCIE_FATAL("Could not find a .tspec runner named '%s'", runner);
-
-    if (strcmp(runner, DEFAULT_TSPEC_RUNNER) == 0) {
-      LOGCIE_INFO("strum is the reference runner: " STRUM_HOMEPAGE);
-      LOGCIE_INFO("Build it and put it on PATH, or point --tspec-runner at the binary");
-    } else {
-      LOGCIE_INFO("Check the path, or drop --tspec-runner to use " DEFAULT_TSPEC_RUNNER);
-    }
-
-    return false;
+  if (slash != NULL && (base == NULL || slash > base)) {
+    base = slash;
   }
 
-  LOGCIE_VERBOSE("Using tspec runner %s", resolved);
-
-  char *cmd[CMD_MAX_ARGV] = {0};
-  int   i                 = 0;
-
-  cmd[i++] = resolved;
-
-  // NOTE: anything positional goes straight to the runner, so
-  // `./build tests tests/filters` narrows a run without this file needing to
-  // know what a target is.
-  OptlyPositional *targets = optly_get_positional(tests, "target");
-
-  if (targets) {
-    for (size_t t = 0; t < targets->count && i < CMD_MAX_ARGV - 1; t++) {
-      cmd[i++] = targets->values[t];
-    }
+  if (base != NULL) {
+    base++;
+  } else {
+    base = running_binary;
   }
 
-  cmd[i] = NULL;
-
-  char line[CMD_MAX_LINE] = {0};
-  cmd_to_string(cmd, line, sizeof(line));
-  LOGCIE_INFO("%s", line);
-
-  if (optly_flag_value_bool(&command, "dry-run")) {
-    return true;
-  }
-
-  return run_cmd(cmd);
+  return strcmp(base, BUILD_SELF_TEMP) == 0 ? BUILD_SELF_BINARY : BUILD_SELF_TEMP;
+#else
+  return running_binary;
+#endif
 }
 
-static char outdir[PATH_MAX_LEN] = {0};
+static bool process_replace_self(const char *path, int argc, char **argv) {
+#ifdef _WIN32
+  char *restart_argv[BUILD_MAX_ARGS];
 
-// NOTE: one example directory is one program. 07_app is several .c files that
-// must be compiled together, and naming the binary after the directory keeps
-// ./out flat.
-typedef struct {
-  char *sources[CMD_MAX_ARGV];
-  int   count;
-  bool  cpp;
-} ExampleSources;
-
-static bool collect_source(const WalkEntry *entry, void *user) {
-  ExampleSources *out = (ExampleSources *)user;
-  char           *ext = strrchr(entry->name, '.');
-
-  if (!ext) {
-    return true;
-  }
-
-  bool cpp = strcmp(ext, ".cpp") == 0;
-
-  if (!cpp && strcmp(ext, ".c") != 0) {
-    return true;
-  }
-
-  if (out->count >= CMD_MAX_ARGV - 16) {
-    LOGCIE_ERROR("Too many source files in one example");
+  if (argc >= BUILD_MAX_ARGS) {
+    errno = E2BIG;
     return false;
   }
 
-  out->cpp = out->cpp || cpp;
+  restart_argv[0] = (char *)path;
 
-  size_t len  = strlen(entry->path) + 1;
-  char  *copy = (char *)malloc(len);
+  for (int i = 1; i < argc; i++) {
+    restart_argv[i] = argv[i];
+  }
 
-  if (!copy) {
-    LOGCIE_FATAL("Out of memory");
+  restart_argv[argc] = NULL;
+  return process_exec(path, restart_argv);
+#else
+  (void)path;
+  (void)argc;
+  return process_exec(argv[0], argv);
+#endif
+}
+
+static double timer_now(void) {
+#ifdef _WIN32
+  LARGE_INTEGER frequency;
+  LARGE_INTEGER counter;
+
+  QueryPerformanceFrequency(&frequency);
+  QueryPerformanceCounter(&counter);
+  return (double)counter.QuadPart / (double)frequency.QuadPart;
+#else
+  struct timespec now;
+
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+    return (double)clock() / (double)CLOCKS_PER_SEC;
+  }
+
+  return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
+#endif
+}
+
+static int compare_file_times(const char *source, const char *binary) {
+#ifdef _WIN32
+  WIN32_FILE_ATTRIBUTE_DATA source_data;
+  WIN32_FILE_ATTRIBUTE_DATA binary_data;
+
+  if (!GetFileAttributesExA(source, GetFileExInfoStandard, &source_data)) {
+    return -2;
+  }
+
+  if (!GetFileAttributesExA(binary, GetFileExInfoStandard, &binary_data)) {
+    return 1;
+  }
+
+  return CompareFileTime(&source_data.ftLastWriteTime, &binary_data.ftLastWriteTime);
+#else
+  struct stat source_stat;
+  struct stat binary_stat;
+
+  if (stat(source, &source_stat) != 0) {
+    return -2;
+  }
+
+  if (stat(binary, &binary_stat) != 0) {
+    return 1;
+  }
+
+#if defined(__APPLE__)
+  if (source_stat.st_mtimespec.tv_sec != binary_stat.st_mtimespec.tv_sec) {
+    return source_stat.st_mtimespec.tv_sec > binary_stat.st_mtimespec.tv_sec ? 1 : -1;
+  }
+
+  if (source_stat.st_mtimespec.tv_nsec != binary_stat.st_mtimespec.tv_nsec) {
+    return source_stat.st_mtimespec.tv_nsec > binary_stat.st_mtimespec.tv_nsec ? 1 : -1;
+  }
+#else
+  if (source_stat.st_mtim.tv_sec != binary_stat.st_mtim.tv_sec) {
+    return source_stat.st_mtim.tv_sec > binary_stat.st_mtim.tv_sec ? 1 : -1;
+  }
+
+  if (source_stat.st_mtim.tv_nsec != binary_stat.st_mtim.tv_nsec) {
+    return source_stat.st_mtim.tv_nsec > binary_stat.st_mtim.tv_nsec ? 1 : -1;
+  }
+#endif
+
+  return 0;
+#endif
+}
+
+static bool copy_file_mtime(const char *source, const char *destination) {
+#ifdef _WIN32
+  WIN32_FILE_ATTRIBUTE_DATA source_data;
+
+  if (!GetFileAttributesExA(source, GetFileExInfoStandard, &source_data)) {
     return false;
   }
 
-  snprintf(copy, len, "%s", entry->path);
-  out->sources[out->count++] = copy;
+  HANDLE file = CreateFileA(destination, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+
+  BOOL ok = SetFileTime(file, NULL, NULL, &source_data.ftLastWriteTime);
+  CloseHandle(file);
+  return ok != 0;
+#else
+  struct stat     st;
+  struct timespec times[2];
+
+  if (stat(source, &st) != 0) {
+    return false;
+  }
+
+#if defined(__APPLE__)
+  times[0] = st.st_atimespec;
+  times[1] = st.st_mtimespec;
+#else
+  times[0] = st.st_atim;
+  times[1] = st.st_mtim;
+#endif
+
+  return utimensat(AT_FDCWD, destination, times, 0) == 0;
+#endif
+}
+
+static const char *debug_sanitizer(bool thread_sanitizer) {
+#ifdef _WIN32
+  (void)thread_sanitizer;
+  return NULL;
+#else
+  return thread_sanitizer ? "-fsanitize=thread" : "-fsanitize=address";
+#endif
+}
+
+static bool path_join(char *out, size_t cap, const char *left, const char *right) {
+  size_t      len       = strlen(left);
+  const char *separator = PATH_SEP;
+
+  if (len > 0 && (left[len - 1] == '/' || left[len - 1] == '\\')) {
+    separator = "";
+  }
+
+  int n = snprintf(out, cap, "%s%s%s", left, separator, right);
+  return n >= 0 && (size_t)n < cap;
+}
+
+static int list_dir(const char *path, DirEntry *entries) {
+  int count = 0;
+
+#ifdef _WIN32
+  char             pattern[BUILD_PATH_MAX];
+  WIN32_FIND_DATAA data;
+  HANDLE           find;
+
+  if (!path_join(pattern, sizeof(pattern), path, "*")) {
+    LOG_ERROR("Directory path is too long: %s", path);
+    return -1;
+  }
+
+  find = FindFirstFileA(pattern, &data);
+
+  if (find == INVALID_HANDLE_VALUE) {
+    LOG_ERROR("Could not open directory %s (error %lu)", path, GetLastError());
+    return -1;
+  }
+
+  do {
+    if (strcmp(data.cFileName, ".") == 0 || strcmp(data.cFileName, "..") == 0) {
+      continue;
+    }
+
+    if (count == BUILD_MAX_ENTRIES || strlen(data.cFileName) >= BUILD_NAME_MAX) {
+      LOG_ERROR("Too many entries or an entry name is too long in %s", path);
+      FindClose(find);
+      return -1;
+    }
+
+    strcpy(entries[count].name, data.cFileName);
+    entries[count].dir  = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                          (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    entries[count].file = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                          !entries[count].dir;
+    count++;
+  } while (FindNextFileA(find, &data));
+
+  DWORD error = GetLastError();
+  FindClose(find);
+
+  if (error != ERROR_NO_MORE_FILES) {
+    LOG_ERROR("Could not finish reading directory %s (error %lu)", path, error);
+    return -1;
+  }
+#else
+  DIR *dir = opendir(path);
+
+  if (dir == NULL) {
+    LOG_ERROR("Could not open directory %s: %s", path, strerror(errno));
+    return -1;
+  }
+
+  struct dirent *entry;
+
+  while ((entry = readdir(dir)) != NULL) {
+    char        full_path[BUILD_PATH_MAX];
+    struct stat st;
+
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+      continue;
+    }
+
+    if (count == BUILD_MAX_ENTRIES || strlen(entry->d_name) >= BUILD_NAME_MAX) {
+      LOG_ERROR("Too many entries or an entry name is too long in %s", path);
+      closedir(dir);
+      return -1;
+    }
+
+    if (!path_join(full_path, sizeof(full_path), path, entry->d_name)) {
+      continue;
+    }
+
+    if (lstat(full_path, &st) != 0) {
+      continue;
+    }
+
+    strcpy(entries[count].name, entry->d_name);
+    entries[count].dir  = S_ISDIR(st.st_mode);
+    entries[count].file = S_ISREG(st.st_mode);
+    count++;
+  }
+
+  closedir(dir);
+#endif
+
+  return count;
+}
+// end of platform-specific code
+
+typedef enum BuildLanguage {
+  BUILD_C,
+  BUILD_CPP
+} BuildLanguage;
+
+typedef struct BuildDirParams {
+  const char        *source_dir;
+  const char        *output_name;
+  const char *const *flags;
+} BuildDirParams;
+
+typedef struct BuildFileParams {
+  const char        *source_file;
+  const char        *suffix;
+  const char *const *flags;
+} BuildFileParams;
+
+typedef struct BuildSubdirsParams {
+  const char        *source_dir;
+  const char        *suffix;
+  const char *const *flags;
+} BuildSubdirsParams;
+
+#define build_dir(options_, source_dir_, output_name_, ...) \
+  build_dir_impl((options_), (BuildDirParams){ \
+    .source_dir = (source_dir_), \
+    .output_name = (output_name_), \
+    __VA_ARGS__ \
+  })
+
+#define build_file(options_, source_file_, ...) \
+  build_file_impl((options_), (BuildFileParams){ \
+    .source_file = (source_file_), \
+    __VA_ARGS__ \
+  })
+
+#define build_subdirs(options_, source_dir_, ...) \
+  build_subdirs_impl((options_), (BuildSubdirsParams){ \
+    .source_dir = (source_dir_), \
+    __VA_ARGS__ \
+  })
+
+typedef struct BuildSources {
+  char        paths[BUILD_MAX_SOURCES][BUILD_PATH_MAX];
+  const char *items[BUILD_MAX_SOURCES];
+  size_t      count;
+  bool        has_c;
+  bool        has_cpp;
+} BuildSources;
+
+typedef struct BuildOptions {
+  const char *cc;
+  const char *cxx;
+  const char *outdir;
+  bool        debug;
+  bool        silent;
+  bool        dry_run;
+  bool        thread_sanitizer;
+} BuildOptions;
+
+typedef struct BuildCommand {
+  char  *args[BUILD_MAX_ARGS];
+  size_t count;
+} BuildCommand;
+
+static char   built_names[BUILD_MAX_TARGETS][BUILD_NAME_MAX];
+static size_t built_count;
+
+static bool command_add(BuildCommand *command, const char *arg) {
+  if (command->count >= BUILD_MAX_ARGS - 1) {
+    LOG_ERROR("Too many command arguments");
+    return false;
+  }
+
+  command->args[command->count++] = (char *)arg;
+  command->args[command->count]   = NULL;
   return true;
 }
 
-// NOTE: an example that needs extra compiler or linker flags puts them in a
-// build.flags file next to its sources, one per line or space separated. Only
-// 09_threads needs this today, for -lpthread, and linking pthreads into every
-// example to serve one of them would be a lie about what the rest require.
-static int read_build_flags(const char *dir, char *storage, size_t cap, char **out, int max) {
-  char path[PATH_MAX_LEN];
-  snprintf(path, sizeof(path), "%s" PATH_SEP "build.flags", dir);
+static bool command_add_many(BuildCommand *command, const char *const *args) {
+  for (const char *const *arg = args; *arg != NULL; arg++) {
+    if (!command_add(command, *arg)) {
+      return false;
+    }
+  }
 
-  FILE *f = fopen(path, "r");
+  return true;
+}
 
-  if (!f) {
+static bool format_command(char *out, size_t cap, char *const argv[]) {
+  size_t len = 0;
+
+  for (size_t i = 0; argv[i] != NULL; i++) {
+    const char *arg   = argv[i];
+    bool        quote = strpbrk(arg, " \t\"\\") != NULL;
+
+    if (i > 0) {
+      if (len + 1 >= cap) {
+        return false;
+      }
+
+      out[len++] = ' ';
+    }
+
+    if (quote) {
+      if (len + 1 >= cap) {
+        return false;
+      }
+
+      out[len++] = '"';
+    }
+
+    for (const char *p = arg; *p != '\0'; p++) {
+      if (quote && (*p == '"' || *p == '\\')) {
+        if (len + 1 >= cap) {
+          return false;
+        }
+
+        out[len++] = '\\';
+      }
+
+      if (len + 1 >= cap) {
+        return false;
+      }
+
+      out[len++] = *p;
+    }
+
+    if (quote) {
+      if (len + 1 >= cap) {
+        return false;
+      }
+
+      out[len++] = '"';
+    }
+  }
+
+  if (len >= cap) {
+    return false;
+  }
+
+  out[len] = '\0';
+  return true;
+}
+
+static int run_command(char *const argv[], bool silent, bool dry_run) {
+  char text[BUILD_COMMAND_MAX];
+
+  if (!silent || dry_run) {
+    if (format_command(text, sizeof(text), argv)) {
+      LOG_INFO("+ %s", text);
+    } else {
+      LOG_WARN("Command is too long to format for logging");
+    }
+  }
+
+  if (dry_run) {
     return 0;
   }
 
-  size_t len = fread(storage, 1, cap - 1, f);
-  fclose(f);
+  int status = process_run(argv);
 
+  if (status != 0) {
+    if (format_command(text, sizeof(text), argv)) {
+      LOG_ERROR("Command failed (%d): %s", status, text);
+    } else {
+      LOG_ERROR("Command failed with status %d", status);
+    }
+  }
+
+  return status;
+}
+
+static bool ensure_outdir(const char *path) {
+  if (is_fs(path, FS_DIR)) {
+    return true;
+  }
+
+  if (is_fs(path, FS_EXISTS)) {
+    LOG_ERROR("Output path exists but is not a directory: %s", path);
+    return false;
+  }
+
+  if (make_dir(path) != 0 && !is_fs(path, FS_DIR)) {
+    LOG_ERROR("Could not create output directory %s: %s", path, strerror(errno));
+    return false;
+  }
+
+  return true;
+}
+
+static bool register_target(const char *name) {
+  for (size_t i = 0; i < built_count; i++) {
+    if (strcmp(built_names[i], name) == 0) {
+      LOG_ERROR("Duplicate target name '%s'", name);
+      return false;
+    }
+  }
+
+  if (built_count >= BUILD_MAX_TARGETS || strlen(name) >= BUILD_NAME_MAX) {
+    LOG_ERROR("Too many targets or target name is too long: %s", name);
+    return false;
+  }
+
+  strcpy(built_names[built_count], name);
+  built_count++;
+  return true;
+}
+
+static int read_flags(const char *path, char *storage, size_t cap, char **flags) {
+  FILE *file = fopen(path, "rb");
+
+  if (file == NULL) {
+    if (errno == ENOENT) {
+      return 0;
+    }
+
+    LOG_ERROR("Could not open flags file %s: %s", path, strerror(errno));
+    return -1;
+  }
+
+  size_t len = fread(storage, 1, cap - 1, file);
+
+  if (ferror(file) || (len == cap - 1 && fgetc(file) != EOF)) {
+    LOG_ERROR("Could not read flags file or it is too large: %s", path);
+    fclose(file);
+    return -1;
+  }
+
+  fclose(file);
   storage[len] = '\0';
 
   int   count = 0;
   char *token = strtok(storage, " \t\r\n");
 
-  while (token && count < max) {
-    out[count++] = token;
-    token        = strtok(NULL, " \t\r\n");
+  while (token != NULL) {
+    if (count == BUILD_MAX_FLAGS) {
+      LOG_ERROR("Too many flags in %s", path);
+      return -1;
+    }
+
+    flags[count++] = token;
+    token          = strtok(NULL, " \t\r\n");
   }
 
   return count;
 }
 
-static bool build_self() {
-  LOGCIE_VERBOSE("Building self");
-
-  char *cmd[9] = {0};
-  int   i      = 0;
-
-  cmd[i++] = optly_flag_value_string(&command, "c-compiler");
-  cmd[i++] = "-Wall";
-  cmd[i++] = "-Wextra";
-  cmd[i++] = "-std=c11";
-  cmd[i++] = "-I.";
-  cmd[i++] = "./build.c";
-  cmd[i++] = "-o";
-  cmd[i++] = "./build";
-  cmd[i++] = NULL;
-
-  char line[CMD_MAX_LINE] = {0};
-  cmd_to_string(cmd, line, sizeof(line));
-  LOGCIE_INFO("%s", line);
-
-  return run_cmd(cmd);
-}
-
-static bool build_example(const char *dir, const char *name) {
-  ExampleSources found;
-  found.count = 0;
-  found.cpp   = false;
-
-  if (!walk_dir(dir, collect_source, &found)) {
+static bool compile_sources(const BuildOptions *options, const char *output_name, BuildLanguage language,
+                            const char *const sources[], const char *const flags[], const char *flags_file) {
+  if (!register_target(output_name)) {
     return false;
   }
 
-  if (found.count == 0) {
-    LOGCIE_VERBOSE("No sources in %s, skipping", dir);
+  char output[BUILD_PATH_MAX];
+
+  if (!path_join(output, sizeof(output), options->outdir, output_name)) {
+    LOG_ERROR("Output path is too long for target %s", output_name);
+    return false;
+  }
+
+  const char *standard_flag = language == BUILD_CPP ? "-std="BUILD_CPP_STANDARD : "-std="BUILD_C_STANDARD;
+
+  char  flags_storage[BUILD_PATH_MAX];
+  char *file_flags[BUILD_MAX_FLAGS];
+  int   file_flag_count = 0;
+
+  if (flags_file != NULL) {
+    file_flag_count = read_flags(flags_file, flags_storage, sizeof(flags_storage), file_flags);
+
+    if (file_flag_count < 0) {
+      return false;
+    }
+  }
+
+  const char  *compiler = language == BUILD_CPP ? options->cxx : options->cc;
+  BuildCommand command  = {0};
+
+  if (!command_add(&command, compiler) || !command_add(&command, standard_flag)) {
+    return false;
+  }
+
+  if (!command_add_many(&command, build_common_flags)) {
+    return false;
+  }
+
+  if (options->debug) {
+    if (!command_add_many(&command, build_debug_flags)) {
+      return false;
+    }
+
+    const char *sanitizer = debug_sanitizer(options->thread_sanitizer);
+
+    if (sanitizer != NULL) {
+      if (!command_add(&command, sanitizer) || !command_add(&command, "-fno-omit-frame-pointer")) {
+        return false;
+      }
+    }
+  } else {
+    if (!command_add_many(&command, build_release_flags)) {
+      return false;
+    }
+  }
+
+  if (!command_add_many(&command, build_include_flags) || !command_add_many(&command, sources)) {
+    return false;
+  }
+
+  if (!command_add(&command, "-o") || !command_add(&command, output)) {
+    return false;
+  }
+
+  if (flags != NULL && !command_add_many(&command, flags)) {
+    return false;
+  }
+
+  for (int i = 0; i < file_flag_count; i++) {
+    if (!command_add(&command, file_flags[i])) {
+      return false;
+    }
+  }
+
+  return run_command(command.args, options->silent, options->dry_run) == 0;
+}
+
+static bool source_language(const char *name, BuildLanguage *language) {
+  const char *extension = strrchr(name, '.');
+
+  if (extension == NULL) {
+    return false;
+  }
+
+  if (strcmp(extension, ".c") == 0) {
+    *language = BUILD_C;
     return true;
   }
 
-  LOGCIE_VERBOSE("Building example %s", name);
-
-  char out[PATH_MAX_LEN];
-  snprintf(out, sizeof(out), "%s%s", outdir, name);
-
-  char *cmd[CMD_MAX_ARGV] = {0};
-  int   i                 = 0;
-
-  cmd[i++] = found.cpp ? optly_flag_value_string(&command, "cpp-compiler")
-                       : optly_flag_value_string(&command, "c-compiler");
-  cmd[i++] = "-Wall";
-  cmd[i++] = "-Wextra";
-  cmd[i++] = found.cpp ? "-std=c++11" : "-std=c99";
-
-  if (optly_flag_value_bool(&command, "debug")) {
-    cmd[i++] = "-ggdb";
-#ifndef _WIN32
-    cmd[i++] = optly_flag_value_bool(&command, "thread-sanitizer") ? "-fsanitize=thread" : "-fsanitize=address";
-#endif
-    cmd[i++] = "-fno-omit-frame-pointer";
-    cmd[i++] = "-DLOGCIE_DEBUG_CHECKS";
-    cmd[i++] = "-Og";
-  } else {
-    cmd[i++] = "-O3";
+  if (strcmp(extension, ".cpp") == 0 || strcmp(extension, ".cc") == 0 || strcmp(extension, ".cxx") == 0) {
+    *language = BUILD_CPP;
+    return true;
   }
 
-  cmd[i++] = "-I.";
+  return false;
+}
 
-  for (int f = 0; f < found.count; f++) {
-    cmd[i++] = found.sources[f];
+static int compare_dir_entries(const void *left, const void *right) {
+  const DirEntry *a = left;
+  const DirEntry *b = right;
+
+  return strcmp(a->name, b->name);
+}
+
+static bool collect_sources(const char *directory, BuildSources *sources) {
+  DirEntry entries[BUILD_MAX_ENTRIES];
+  int      count = list_dir(directory, entries);
+
+  if (count < 0) {
+    return false;
   }
 
-  cmd[i++] = "-o";
-  cmd[i++] = out;
+  qsort(entries, (size_t)count, sizeof(entries[0]), compare_dir_entries);
 
-  char  flag_storage[PATH_MAX_LEN];
-  char *flags[16];
-  int   flag_count = read_build_flags(dir, flag_storage, sizeof(flag_storage), flags, 16);
+  for (int i = 0; i < count; i++) {
+    char path[BUILD_PATH_MAX];
 
-  for (int f = 0; f < flag_count && i < CMD_MAX_ARGV - 1; f++) {
-    cmd[i++] = flags[f];
+    if (!path_join(path, sizeof(path), directory, entries[i].name)) {
+      LOG_ERROR("Path is too long: %s/%s", directory, entries[i].name);
+      return false;
+    }
+
+    if (entries[i].dir) {
+      if (!collect_sources(path, sources)) {
+        return false;
+      }
+
+      continue;
+    }
+
+    BuildLanguage language;
+
+    if (!entries[i].file || !source_language(entries[i].name, &language)) {
+      continue;
+    }
+
+    if (sources->count >= BUILD_MAX_SOURCES - 1) {
+      LOG_ERROR("Too many source files under %s (maximum %d)", directory, BUILD_MAX_SOURCES - 1);
+      return false;
+    }
+
+    strcpy(sources->paths[sources->count], path);
+    sources->items[sources->count] = sources->paths[sources->count];
+    sources->count++;
+    sources->has_c   = sources->has_c || language == BUILD_C;
+    sources->has_cpp = sources->has_cpp || language == BUILD_CPP;
   }
 
-  cmd[i++] = NULL;
+  sources->items[sources->count] = NULL;
+  return true;
+}
 
-  char line[CMD_MAX_LINE] = {0};
-  cmd_to_string(cmd, line, sizeof(line));
-  LOGCIE_INFO("%s", line);
+static bool build_sources_language(const BuildSources *sources, const char *directory, BuildLanguage *language) {
+  if (sources->has_c && sources->has_cpp) {
+    LOG_ERROR("Mixed C and C++ sources in %s; split them into separate targets", directory);
+    return false;
+  }
 
-  bool ok = optly_flag_value_bool(&command, "dry-run") || run_cmd(cmd);
+  *language = sources->has_cpp ? BUILD_CPP : BUILD_C;
+  return true;
+}
 
-  for (int f = 0; f < found.count; f++) {
-    free(found.sources[f]);
+static bool strip_extension(char *out, size_t cap, const char *name) {
+  const char *dot = strrchr(name, '.');
+
+  if (dot == NULL || dot == name) {
+    return false;
+  }
+
+  size_t len = (size_t)(dot - name);
+
+  if (len >= cap) {
+    return false;
+  }
+
+  memcpy(out, name, len);
+  out[len] = '\0';
+  return true;
+}
+
+static const char *path_basename(const char *path) {
+  const char *slash     = strrchr(path, '/');
+  const char *backslash = strrchr(path, '\\');
+
+  if (backslash != NULL && (slash == NULL || backslash > slash)) {
+    slash = backslash;
+  }
+
+  return slash == NULL ? path : slash + 1;
+}
+
+static bool make_output_name(char *out, size_t cap, const char *name, const char *suffix) {
+  int n = snprintf(out, cap, "%s%s", name, suffix == NULL ? EXE_SUFFIX : suffix);
+  return n >= 0 && (size_t)n < cap;
+}
+
+static bool make_source_flags_file(char *out, size_t cap, const char *source_file) {
+  const char *dot = strrchr(source_file, '.');
+
+  if (dot == NULL) {
+    return false;
+  }
+
+  int n = snprintf(out, cap, "%.*s.flags", (int)(dot - source_file), source_file);
+  return n >= 0 && (size_t)n < cap;
+}
+
+bool build_dir_impl(const BuildOptions *options, const BuildDirParams params) {
+  if (!is_fs(params.source_dir, FS_DIR)) {
+    LOG_ERROR("Source directory does not exist: %s", params.source_dir);
+    return false;
+  }
+
+  BuildSources sources = {0};
+
+  if (!collect_sources(params.source_dir, &sources)) {
+    return false;
+  }
+
+  if (sources.count == 0) {
+    LOG_ERROR("No source files found under %s", params.source_dir);
+    return false;
+  }
+
+  BuildLanguage language;
+
+  if (!build_sources_language(&sources, params.source_dir, &language)) {
+    return false;
+  }
+
+  char output_name[BUILD_NAME_MAX];
+  char flags_file[BUILD_PATH_MAX];
+
+  if (strrchr(params.output_name, '.') != NULL) {
+    int n = snprintf(output_name, sizeof(output_name), "%s", params.output_name);
+
+    if (n < 0 || (size_t)n >= sizeof(output_name)) {
+      LOG_ERROR("Output name is too long: %s", params.output_name);
+      return false;
+    }
+  } else if (!make_output_name(output_name, sizeof(output_name), params.output_name, NULL)) {
+    LOG_ERROR("Output name is too long: %s", params.output_name);
+    return false;
+  }
+
+  if (!path_join(flags_file, sizeof(flags_file), params.source_dir, "build.flags")) {
+    LOG_ERROR("Flags path is too long in %s", params.source_dir);
+    return false;
+  }
+
+  return compile_sources(options, output_name, language, sources.items, params.flags, flags_file);
+}
+
+bool build_file_impl(const BuildOptions *options, const BuildFileParams params) {
+  BuildLanguage language;
+
+  if (!is_fs(params.source_file, FS_FILE) || !source_language(params.source_file, &language)) {
+    LOG_ERROR("Not a supported source file: %s", params.source_file);
+    return false;
+  }
+
+  const char *basename = path_basename(params.source_file);
+  char        name[BUILD_NAME_MAX];
+  char        output_name[BUILD_NAME_MAX];
+  char        flags_file[BUILD_PATH_MAX];
+
+  if (!strip_extension(name, sizeof(name), basename)) {
+    LOG_ERROR("Could not derive target name from %s", params.source_file);
+    return false;
+  }
+
+  if (!make_output_name(output_name, sizeof(output_name), name, params.suffix) ||
+      !make_source_flags_file(flags_file, sizeof(flags_file), params.source_file)) {
+    LOG_ERROR("Output or flags path is too long for %s", params.source_file);
+    return false;
+  }
+
+  const char *sources[] = {params.source_file, NULL};
+  return compile_sources(options, output_name, language, sources, params.flags, flags_file);
+}
+
+bool build_subdirs_impl(const BuildOptions *options, const BuildSubdirsParams params) {
+  if (!is_fs(params.source_dir, FS_DIR)) {
+    return true;
+  }
+
+  DirEntry entries[BUILD_MAX_ENTRIES];
+  int      count = list_dir(params.source_dir, entries);
+
+  if (count < 0) {
+    return false;
+  }
+
+  qsort(entries, (size_t)count, sizeof(entries[0]), compare_dir_entries);
+
+  bool ok = true;
+
+  for (int i = 0; i < count; i++) {
+    if (!entries[i].dir) {
+      continue;
+    }
+
+    char directory[BUILD_PATH_MAX];
+
+    if (!path_join(directory, sizeof(directory), params.source_dir, entries[i].name)) {
+      LOG_ERROR("Directory path is too long: %s/%s", params.source_dir, entries[i].name);
+      ok = false;
+      continue;
+    }
+
+    BuildSources sources = {0};
+
+    if (!collect_sources(directory, &sources)) {
+      ok = false;
+      continue;
+    }
+
+    if (sources.count == 0) {
+      continue;
+    }
+
+    BuildLanguage language;
+
+    if (!build_sources_language(&sources, directory, &language)) {
+      ok = false;
+      continue;
+    }
+
+    char output_name[BUILD_NAME_MAX];
+    char flags_file[BUILD_PATH_MAX];
+
+    if (!make_output_name(output_name, sizeof(output_name), entries[i].name, params.suffix) ||
+        !path_join(flags_file, sizeof(flags_file), directory, "build.flags")) {
+      LOG_ERROR("Output or flags path is too long for %s", directory);
+      ok = false;
+      continue;
+    }
+
+    if (!compile_sources(options, output_name, language, sources.items, params.flags, flags_file)) {
+      ok = false;
+    }
   }
 
   return ok;
 }
 
-// NOTE: the directories are numbered to be read in order, so the build log
-// should follow that order rather than whatever the filesystem hands back.
-static int compare_names(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
-#define MAX_EXAMPLES 64
-
-static bool build_examples(void) {
-  const char *root = "." PATH_SEP "examples";
-  bool        all  = true;
-
-  char  names[MAX_EXAMPLES][PATH_MAX_LEN];
-  char *order[MAX_EXAMPLES];
-  int   count = 0;
-
-#ifdef _WIN32
-  WIN32_FIND_DATA fd;
-  char            search[PATH_MAX_LEN];
-  snprintf(search, sizeof(search), "%s\\*", root);
-
-  HANDLE hFind = FindFirstFile(search, &fd);
-
-  if (hFind == INVALID_HANDLE_VALUE) {
-    LOGCIE_ERROR("Could not open %s", root);
+static bool run_tests(const BuildOptions *options, OptlyCommand *tests_command) {
+  if (!is_fs("tests", FS_DIR)) {
+    LOG_ERROR("No tests/ directory in the project root");
     return false;
   }
 
-  do {
-    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-      continue;
-    }
+  const char      *runner  = optly_flag_value_string(tests_command, "tspec-runner");
+  OptlyPositional *targets = optly_get_positional(tests_command, "target");
+  BuildCommand     command = {0};
 
-    if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
-      continue;
-    }
-
-    if (count < MAX_EXAMPLES) {
-      snprintf(names[count], PATH_MAX_LEN, "%s", fd.cFileName);
-      order[count] = names[count];
-      count++;
-    }
-  } while (FindNextFile(hFind, &fd));
-
-  FindClose(hFind);
-#else
-  DIR *d = opendir(root);
-
-  if (!d) {
-    LOGCIE_ERROR("Could not open %s: %s", root, strerror(errno));
+  if (!command_add(&command, runner) || !command_add(&command, "tests")) {
     return false;
   }
 
-  struct dirent *e;
-
-  while ((e = readdir(d)) != NULL) {
-    if (e->d_name[0] == '.') {
-      continue;
-    }
-
-    char dir[PATH_MAX_LEN];
-    snprintf(dir, sizeof(dir), "%s/%s", root, e->d_name);
-
-    struct stat st;
-
-    if (stat(dir, &st) == -1 || !S_ISDIR(st.st_mode)) {
-      continue;
-    }
-
-    if (count < MAX_EXAMPLES) {
-      snprintf(names[count], PATH_MAX_LEN, "%s", e->d_name);
-      order[count] = names[count];
-      count++;
+  if (targets != NULL) {
+    for (size_t i = 0; i < targets->count; i++) {
+      if (!command_add(&command, targets->values[i])) {
+        return false;
+      }
     }
   }
 
-  closedir(d);
-#endif
-
-  qsort(order, (size_t)count, sizeof(*order), compare_names);
-
-  for (int i = 0; i < count; i++) {
-    char dir[PATH_MAX_LEN];
-    snprintf(dir, sizeof(dir), "%s" PATH_SEP "%s", root, order[i]);
-    all = build_example(dir, order[i]) && all;
-  }
-
-  return all;
+  return run_command(command.args, options->silent, options->dry_run) == 0;
 }
 
-int main(int argc, char *argv[]) {
-  setup_logcie();
-  optly_parse_args(argc, argv, &command);
+static bool rebuild_if_needed(const char *compiler, int argc, char **argv, bool silent) {
+  int comparison = compare_file_times(BUILD_SELF_SOURCE, argv[0]);
 
-  if (optly_flag_value_bool(&command, "silent")) {
-    stdout_sink_log_level = LOGCIE_LEVEL_WARN;
+  if (comparison == -2) {
+    LOG_ERROR("Could not stat %s: %s", BUILD_SELF_SOURCE, strerror(errno));
+    return false;
   }
 
-  if (!build_self()) {
+  if (comparison <= 0) {
+    return true;
+  }
+
+  const char  *output  = self_rebuild_output(argv[0]);
+  BuildCommand command = {0};
+
+  if (
+    !command_add(&command, compiler) ||
+    !command_add(&command, "-o") ||
+    !command_add(&command, output) ||
+    !command_add(&command, BUILD_SELF_SOURCE) ||
+    !command_add_many(&command, build_release_flags) ||
+    !command_add_many(&command, build_common_flags)
+  ) {
+    return false;
+  }
+
+  if (run_command(command.args, silent, false) != 0) {
+    LOG_ERROR("Could not rebuild %s", argv[0]);
+    return false;
+  }
+
+  if (compare_file_times(BUILD_SELF_SOURCE, output) > 0 && !copy_file_mtime(BUILD_SELF_SOURCE, output)) {
+    LOG_ERROR("Could not update timestamp for %s: %s", output, strerror(errno));
+    return false;
+  }
+
+  if (!process_replace_self(output, argc, argv)) {
+    LOG_ERROR("Could not restart %s: %s", output, strerror(errno));
+  }
+
+  return false;
+}
+
+static OptlyCommand command = optly_command(
+  "build",
+  .description = "Build project targets",
+  .flags       = optly_flags(
+    optly_flag_bool("debug", .shortname = 'd', .description = "Compile with debug flags"),
+    optly_flag_bool("silent", .shortname = 's', .description = "Hide command output"),
+    optly_flag_string("outdir", .shortname = 'o', .description = "Set output directory", .value.as_string = BUILD_DEFAULT_OUTDIR),
+    optly_flag_string("c-compiler", .shortname = 'c', .description = "Set C compiler", .value.as_string = BUILD_DEFAULT_CC),
+    optly_flag_string("cpp-compiler", .shortname = 'x', .description = "Set C++ compiler", .value.as_string = BUILD_DEFAULT_CXX),
+    optly_flag_bool("dry-run", .shortname = 'r', .description = "Show commands without running them"),
+    optly_flag_bool("thread-sanitizer", .shortname = 't', .description = "Use thread sanitizer instead of address sanitizer")
+  ),
+  .commands = optly_commands(
+    optly_command(
+      "tests",
+      .description = "Run the .tspec test suite",
+      .flags       = optly_flags(
+        optly_flag_string("tspec-runner", .shortname = 't', .description = "Executable used to run .tspec files", .value.as_string = BUILD_DEFAULT_TSPEC)
+      ),
+      .positionals = optly_positionals(
+        optly_positional("target", .description = "Arguments passed through to the runner", .min = 0, .max = 0)
+      )
+    )
+
+    /* CHANGEME: Add another command here, e.g.:
+    , optly_command(
+        "nginx",
+        .description = "Control nginx",
+        .flags = optly_flags(
+          optly_flag_string("action",
+            .shortname = 'a',
+            .description = "start, stop, reload or status"
+          )
+        )
+      )
+    */
+  )
+);
+
+int main(int argc, char **argv) {
+  OptlyErrors errors = optly_parse_args(argc, argv, &command);
+
+  if (errors.count > 0) {
+    return 2;
+  }
+
+  BuildOptions options;
+  options.cc               = optly_flag_value_string(&command, "c-compiler");
+  options.cxx              = optly_flag_value_string(&command, "cpp-compiler");
+  options.outdir           = optly_flag_value_string(&command, "outdir");
+  options.debug            = optly_flag_value_bool(&command, "debug");
+  options.silent           = optly_flag_value_bool(&command, "silent");
+  options.dry_run          = optly_flag_value_bool(&command, "dry-run");
+  options.thread_sanitizer = optly_flag_value_bool(&command, "thread-sanitizer");
+
+  if (!rebuild_if_needed(options.cc, argc, argv, options.silent)) {
     return 1;
   }
 
-  if (optly_is_command(command.next_command, "tests")) {
-    return run_tests(command.next_command) ? 0 : 1;
-  }
+  OptlyCommand *subcommand = command.next_command;
 
-  snprintf(outdir, sizeof(outdir), "%s", optly_flag_value_string(&command, "outdir"));
-  size_t outdir_len = strlen(outdir);
-
-  if (outdir_len > 0 && outdir[outdir_len - 1] != PATH_SEP[0]) {
-    outdir[outdir_len++] = PATH_SEP[0];
-    outdir[outdir_len]   = '\0';
-  }
-
-  if (!dir_exists(outdir)) {
-    LOGCIE_WARN("Output direcotry does not exist. Creating...");
-
-    if (mkdir(outdir, 0755) == -1) {
-      LOGCIE_FATAL("Can not create output directory %s: %s", outdir, strerror(errno));
-      return 1;
+  if (subcommand != NULL) {
+    if (optly_is_command(subcommand, "tests")) {
+      return run_tests(&options, subcommand) ? 0 : 1;
     }
+
+    /* CHANGEME: handle project-specific commands declared in command.commands.
+     * Example after adding the nginx command above:
+     *
+     * if (optly_is_command(subcommand, "nginx")) {
+     *   const char *action = optly_flag_value_string(subcommand, "action");
+     *   char *args[] = { "systemctl", (char *)action, "nginx", NULL };
+     *   return run_command(args, options.silent, false) == 0 ? 0 : 1;
+     * }
+     */
+
+    LOG_ERROR("Unhandled command: %s", subcommand->name);
+    return 2;
   }
 
-  return build_examples() ? 0 : 1;
+  double started = timer_now();
+
+  if (!options.dry_run && !ensure_outdir(options.outdir)) {
+    // Yes, I am using goto. Because fuck you!
+    goto failed;
+  }
+
+  built_count = 0;
+
+  // CHANGEME:  add root-level targets or pre-build step here.
+
+  if (!build_subdirs(&options, "examples")) {
+    goto failed;
+  }
+
+  if (built_count == 0) {
+    LOG_WARN("No targets found; add targets in main() or source files to a configured directory");
+    LOG_WARN("Nothing to build");
+    return 3;
+  }
+
+  /* CHANGEME: add project-specific steps after a successful build. */
+
+  if (!options.silent) {
+    LOG_INFO("Build completed (%lu target%s) in %.2fs", (unsigned long)built_count, built_count == 1 ? "" : "s", timer_now() - started);
+  }
+
+  return 0;
+
+failed:
+    LOG_ERROR("Build failed in %.2fs", timer_now() - started);
+    return 1;
 }
+
+/*
+License: build.c:
+   ------------------------------------------------------------------------------
+   This software is available under 2 licenses -- choose whichever you prefer.
+   ------------------------------------------------------------------------------
+   ALTERNATIVE A - MIT License
+   Copyright (c) 2026 Nikita Chulkov nikita_chul@mail.ru
+   Permission is hereby granted, free of charge, to any person obtaining a copy of
+   this software and associated documentation files (the "Software"), to deal in
+   the Software without restriction, including without limitation the rights to
+   use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+   of the Software, and to permit persons to whom the Software is furnished to do
+   so, subject to the following conditions:
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+   ------------------------------------------------------------------------------
+   ALTERNATIVE B - Public Domain (www.unlicense.org)
+   This is free and unencumbered software released into the public domain.
+   Anyone is free to copy, modify, publish, use, compile, sell, or distribute this
+   software, either in source code form or as a compiled binary, for any purpose,
+   commercial or non-commercial, and by any means.
+   In jurisdictions that recognize copyright laws, the author or authors of this
+   software dedicate any and all copyright interest in the software to the public
+   domain. We make this dedication for the benefit of the public at large and to
+   the detriment of our heirs and successors. We intend this dedication to be an
+   overt act of relinquishment in perpetuity of all present and future rights to
+   this software under copyright law.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+   ------------------------------------------------------------------------------
+
+License: optly:
+   ------------------------------------------------------------------------------
+   This software is available under 2 licenses -- choose whichever you prefer.
+   ------------------------------------------------------------------------------
+   ALTERNATIVE A - MIT License
+   Copyright (c) 2026 Nikita Chulkov nikita_chul@mail.ru
+   Permission is hereby granted, free of charge, to any person obtaining a copy of
+   this software and associated documentation files (the "Software"), to deal in
+   the Software without restriction, including without limitation the rights to
+   use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+   of the Software, and to permit persons to whom the Software is furnished to do
+   so, subject to the following conditions:
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+   ------------------------------------------------------------------------------
+   ALTERNATIVE B - Public Domain (www.unlicense.org)
+   This is free and unencumbered software released into the public domain.
+   Anyone is free to copy, modify, publish, use, compile, sell, or distribute this
+   software, either in source code form or as a compiled binary, for any purpose,
+   commercial or non-commercial, and by any means.
+   In jurisdictions that recognize copyright laws, the author or authors of this
+   software dedicate any and all copyright interest in the software to the public
+   domain. We make this dedication for the benefit of the public at large and to
+   the detriment of our heirs and successors. We intend this dedication to be an
+   overt act of relinquishment in perpetuity of all present and future rights to
+   this software under copyright law.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+   ------------------------------------------------------------------------------
+*/
