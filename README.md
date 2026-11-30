@@ -137,8 +137,7 @@ Define any of these **before** you include `logcie.h` (or before
 
 ## Building Examples
 
-Logcie is header-only, so there is nothing to build to use it. The build
-system compiles the examples and runs the test suite.
+Logcie uses build system [build.c](https://github.com/Strongleong/build.c)
 
 ```sh
 cc -o build build.c   # once
