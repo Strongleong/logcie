@@ -1,5 +1,5 @@
 /*
- * Logcie v3.3.0 - Logging Library (Single Header)
+ * Logcie v3.3.1 - Logging Library (Single Header)
  *
  * Description:
  *   Logcie is a lightweight, modular, single-header logging library written in C.
@@ -377,7 +377,7 @@
 // Versioning macros
 #define LOGCIE_VERSION_MAJOR         3
 #define LOGCIE_VERSION_MINOR         3
-#define LOGCIE_VERSION_RELEASE       0
+#define LOGCIE_VERSION_RELEASE       1
 #define LOGCIE_VERSION_NUMBER        (LOGCIE_VERSION_MAJOR * 100 * 100 + LOGCIE_VERSION_MINOR * 100 + LOGCIE_VERSION_RELEASE)
 #define LOGCIE_VERSION_FULL          LOGCIE_VERSION_MAJOR.LOGCIE_VERSION_MINOR.LOGCIE_VERSION_RELEASE
 #define LOGCIE_QUOTE(str)            #str

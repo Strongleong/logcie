@@ -2,6 +2,20 @@
 
 ## Upcoming
 
+## v3.3.1
+
+### Fixed
+
+- MinGW builds now use `localtime_s` and `gmtime_s` on Windows instead of POSIX
+ `localtime_r` and `gmtime_r`, even when `_GNU_SOURCE` or `_POSIX_C_SOURCE` is defined.
+
+- C++ filter constructors now work with C++14. They no longer rely on C++20 designated
+  initializers, and all built-in filter constructors are available in C++.
+
+- MinGW printf format checking now uses `__MINGW_PRINTF_FORMAT` when available,
+  matching the selected printf implementation. Also fixed the fallback when `__has_attribute`
+  is available but the `format` attribute is not.
+
 ## v3.3.0
 
 ### Added
