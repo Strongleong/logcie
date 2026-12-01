@@ -2358,7 +2358,7 @@ static bool bootstrap(const BuildOptions *options) {
     "      - uses: actions/checkout@v6\n"
     "\n"
     "      - name: Build the build tool\n"
-    "        run: gcc -std=c11 -Wall -Wextra -Werror -pedantic build.c -o build.exe\n"
+    "        run: gcc -Wall -Wextra -Werror build.c -o build.exe\n"
     "\n"
     "      - name: Build project\n"
     "        run: ./build.exe -c gcc -x g++\n"
