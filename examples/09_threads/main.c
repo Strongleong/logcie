@@ -26,7 +26,7 @@
 #define WORKER_RET_VALUE   0
 #define THREAD_HANDLE_TYPE HANDLE
 
-typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
+typedef DWORD (WINAPI *worker_fn_t)(LPVOID);
 
 int create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
   *thread = CreateThread(NULL, 0, worker_fn, (LPVOID)t, 0, NULL);
@@ -47,7 +47,7 @@ void join_threads(HANDLE *threads) {
 #define WORKER_RET_VALUE   NULL
 #define THREAD_HANDLE_TYPE pthread_t
 
-typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
+typedef void *(*worker_fn_t)(void *);
 
 int create_thread(pthread_t *thread, intptr_t t, worker_fn_t worker_fn) {
   return pthread_create(thread, NULL, worker_fn, (void *)t) == 0;

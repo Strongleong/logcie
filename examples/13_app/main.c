@@ -29,7 +29,7 @@
 #define WORKER_RET_VALUE   0
 #define THREAD_HANDLE_TYPE HANDLE
 
-typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
+typedef DWORD (WINAPI *worker_fn_t)(LPVOID);
 
 int create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
   *thread = CreateThread(NULL, 0, worker_fn, (LPVOID)t, 0, NULL);
@@ -50,7 +50,7 @@ void join_threads(HANDLE *threads) {
 #define WORKER_RET_VALUE   NULL
 #define THREAD_HANDLE_TYPE pthread_t
 
-typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
+typedef void *(*worker_fn_t)(void *);
 
 int create_thread(pthread_t *thread, intptr_t t, worker_fn_t worker_fn) {
   return pthread_create(thread, NULL, worker_fn, (void *)t) == 0;
@@ -128,30 +128,30 @@ static size_t json_formatter(Logcie_Writer *writer, void *user_data, Logcie_Log 
   return writer->write(writer->data, &log, line, len);
 }
 
-// Console: INFO and up, but never the storage chatter. Neither storage.c nor
-// api.c is aware of this.
-static Logcie_Sink console = {
-  .formatter = {logcie_token_formatter, "$c$L$<6$r $(($M))$<9 $m"},
-  .writer    = {console_writer, console_flush, NULL},
-  .filter    = logcie_filter_and(
-    logcie_filter_level_min(LOGCIE_LEVEL_INFO),
-    logcie_filter_not(logcie_filter_module_prefix_eq("app.storage"))
-  )
-};
-
-// File: everything, as one JSON object per line.
-static Logcie_Sink logfile = {
-  .formatter = {json_formatter, NULL},
-  .writer    = {logcie_file_writer, logcie_file_flush, NULL},
-  .filter    = {NULL, NULL}
-};
-
 static WORKER_RET_TYPE worker_main(WORKER_ARG_TYPE arg) {
   api_serve((int)(intptr_t)arg, 4);
   return WORKER_RET_VALUE;
 }
 
 int main(void) {
+  // Console: INFO and up, but never the storage chatter. Neither storage.c nor
+  // api.c is aware of this.
+  Logcie_Sink console = {
+    .formatter = {logcie_token_formatter, "$c$L$<6$r $(($M))$<9 $m"},
+    .writer    = {console_writer, console_flush, NULL},
+    .filter    = logcie_filter_and(
+      logcie_filter_level_min(LOGCIE_LEVEL_INFO),
+      logcie_filter_not(logcie_filter_module_prefix_eq("app.storage"))
+    )
+  };
+
+  // File: everything, as one JSON object per line.
+  Logcie_Sink logfile = {
+    .formatter = {json_formatter, NULL},
+    .writer    = {logcie_file_writer, logcie_file_flush, NULL},
+    .filter    = {NULL, NULL}
+  };
+
   logfile.writer.data = fopen("app.log", "w");
 
   if (!logfile.writer.data) {
