@@ -1339,7 +1339,7 @@ static void logcie_localtime(const time_t *t, struct tm *out) {
 static void logcie_gmtime(const time_t *t, struct tm *out) {
   memset(out, 0, sizeof(*out));
 
-#if defined(_MSC_VER)
+#if defined(_WIN32)
   gmtime_s(out, t);
 #elif defined(_POSIX_C_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
   gmtime_r(t, out);
