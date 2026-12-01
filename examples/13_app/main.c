@@ -17,9 +17,51 @@
 // before any header, which is why this comes first.
 #define _POSIX_C_SOURCE 200809L
 
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+
+#define WORKERS 3
+
+#ifdef _WIN32
+#include <windows.h>
+#define WORKER_RET_TYPE    DWORD WINAPI
+#define WORKER_ARG_TYPE    LPVOID
+#define WORKER_RET_VALUE   0
+#define THREAD_HANDLE_TYPE HANDLE
+
+typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
+
+bool create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
+  *thread = CreateThread(NULL, 0, worker_fn, (LPVOID)t, 0, NULL);
+  return *thread != NULL;
+}
+
+void join_threads(pthread_t *threads) {
+  WaitForMultipleObjects(THREADS, threads, TRUE, INFINITE);
+
+  for (int t = 0; t < THREADS; t++) {
+    CloseHandle(threads[t]);
+  }
+}
+#else
+#include <pthread.h>
+#define WORKER_RET_TYPE    void *
+#define WORKER_ARG_TYPE    void *
+#define WORKER_RET_VALUE   NULL
+#define THREAD_HANDLE_TYPE pthread_t
+
+typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
+
+int create_thread(pthread_t *thread, intptr_t t, worker_fn_t worker_fn) {
+  return pthread_create(thread, NULL, worker_fn, (void *)t) == 0;
+}
+
+void join_threads(pthread_t *threads) {
+  for (int t = 0; t < WORKERS; t++) {
+    pthread_join(threads[t], NULL);
+  }
+}
+#endif
 
 #define LOGCIE_MODULE "app"
 #define LOGCIE_THREAD_SAFE
@@ -27,8 +69,6 @@
 #include <logcie.h>
 
 #include "app.h"
-
-#define WORKERS 3
 
 // Warnings and worse belong on stderr so a shell can separate them.
 static size_t console_writer(void *user_data, const Logcie_Log *log, const char *bytes, size_t len) {
@@ -106,9 +146,9 @@ static Logcie_Sink logfile = {
   .filter    = {NULL, NULL}
 };
 
-static void *worker_main(void *arg) {
+static WORKER_RET_TYPE worker_main(WORKER_ARG_TYPE arg) {
   api_serve((int)(intptr_t)arg, 4);
-  return NULL;
+  return WORKER_RET_VALUE;
 }
 
 int main(void) {
@@ -129,18 +169,16 @@ int main(void) {
 
   // Sinks are registered before the threads start and removed after they join.
   // LOGCIE_THREAD_SAFE covers logging, not reconfiguration.
-  pthread_t workers[WORKERS];
+  THREAD_HANDLE_TYPE workers[WORKERS];
 
   for (long i = 0; i < WORKERS; i++) {
-    if (pthread_create(&workers[i], NULL, worker_main, (void *)i) != 0) {
+    if (!create_thread(&workers[i], i, worker_main)) {
       LOGCIE_ERROR("cannot start worker %ld", i);
       return 1;
     }
   }
 
-  for (int i = 0; i < WORKERS; i++) {
-    pthread_join(workers[i], NULL);
-  }
+  join_threads(workers);
 
   storage_close();
   LOGCIE_INFO("done, see app.log for the full trace");

@@ -20,10 +20,102 @@
 #define LOGCIE_THREAD_SAFE
 #define LOGCIE_IMPLEMENTATION
 #include <logcie.h>
-
-#include <pthread.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef _WIN32
+#include <windows.h>
+typedef SRWLOCK            Async_Mutex;
+typedef CONDITION_VARIABLE Async_Condition;
+typedef HANDLE             Async_Thread;
+
+static void async_mutex_init(Async_Mutex *mutex) {
+  InitializeSRWLock(mutex);
+}
+
+static void async_mutex_destroy(Async_Mutex *mutex) {
+  (void)mutex;
+}
+
+static void async_mutex_lock(Async_Mutex *mutex) {
+  AcquireSRWLockExclusive(mutex);
+}
+
+static void async_mutex_unlock(Async_Mutex *mutex) {
+  ReleaseSRWLockExclusive(mutex);
+}
+
+static void async_condition_init(Async_Condition *condition) {
+  InitializeConditionVariable(condition);
+}
+
+static void async_condition_destroy(Async_Condition *condition) {
+  (void)condition;
+}
+
+static void async_condition_signal(Async_Condition *condition) {
+  WakeConditionVariable(condition);
+}
+
+static void async_condition_wait(Async_Condition *condition, Async_Mutex *mutex) {
+  SleepConditionVariableSRW(condition, mutex, INFINITE, 0);
+}
+
+static int async_thread_create(Async_Thread *thread, DWORD(WINAPI *start)(LPVOID), void *arg) {
+  *thread = CreateThread(NULL, 0, start, arg, 0, NULL);
+  return *thread != NULL;
+}
+
+static void async_thread_join(Async_Thread thread) {
+  WaitForSingleObject(thread, INFINITE);
+  CloseHandle(thread);
+}
+#else
+#include <pthread.h>
+typedef pthread_mutex_t Async_Mutex;
+typedef pthread_cond_t  Async_Condition;
+typedef pthread_t       Async_Thread;
+
+static void async_mutex_init(Async_Mutex *mutex) {
+  pthread_mutex_init(mutex, NULL);
+}
+
+static void async_mutex_destroy(Async_Mutex *mutex) {
+  pthread_mutex_destroy(mutex);
+}
+
+static void async_mutex_lock(Async_Mutex *mutex) {
+  pthread_mutex_lock(mutex);
+}
+
+static void async_mutex_unlock(Async_Mutex *mutex) {
+  pthread_mutex_unlock(mutex);
+}
+
+static void async_condition_init(Async_Condition *condition) {
+  pthread_cond_init(condition, NULL);
+}
+
+static void async_condition_destroy(Async_Condition *condition) {
+  pthread_cond_destroy(condition);
+}
+
+static void async_condition_signal(Async_Condition *condition) {
+  pthread_cond_signal(condition);
+}
+
+static void async_condition_wait(Async_Condition *condition, Async_Mutex *mutex) {
+  pthread_cond_wait(condition, mutex);
+}
+
+static int async_thread_create(Async_Thread *thread, void *(*start)(void *), void *arg) {
+  return pthread_create(thread, NULL, start, arg) == 0;
+}
+
+static void async_thread_join(Async_Thread thread) {
+  pthread_join(thread, NULL);
+}
+#endif
 
 #define QUEUE_SLOTS 64
 #define LINE_MAX    256
@@ -35,34 +127,43 @@ typedef struct {
   size_t count;
   size_t dropped;
 
-  pthread_mutex_t lock;
-  pthread_cond_t  filled;
-  pthread_cond_t  drained;
-  pthread_t       thread;
-  int             running;
+  Async_Mutex     lock;
+  Async_Condition filled;
+  Async_Condition drained;
+  Async_Thread    thread;
+
+  int running;
 } Async_Sink;
 
 // Stands in for the slow thing: a socket, a stalling disk.
 static void slow_write(const char *bytes, size_t len) {
+#ifdef _WIN32
+  Sleep(2);
+#else
   struct timespec pause = {0, 2 * 1000 * 1000};
-
   nanosleep(&pause, NULL);
+#endif
+
   fwrite(bytes, 1, len, stdout);
 }
 
+#ifdef _WIN32
+static DWORD WINAPI async_sink_main(LPVOID arg) {
+#else
 static void *async_sink_main(void *arg) {
+#endif
   Async_Sink *queue = (Async_Sink *)arg;
 
   for (;;) {
-    pthread_mutex_lock(&queue->lock);
+    async_mutex_lock(&queue->lock);
 
     while (queue->running && queue->count == 0) {
-      pthread_cond_signal(&queue->drained);
-      pthread_cond_wait(&queue->filled, &queue->lock);
+      async_condition_signal(&queue->drained);
+      async_condition_wait(&queue->filled, &queue->lock);
     }
 
     if (queue->count == 0) {
-      pthread_mutex_unlock(&queue->lock);
+      async_mutex_unlock(&queue->lock);
       break;
     }
 
@@ -74,17 +175,17 @@ static void *async_sink_main(void *arg) {
     memcpy(line, queue->lines[queue->head], len);
     queue->head = (queue->head + 1) % QUEUE_SLOTS;
     queue->count--;
-    pthread_mutex_unlock(&queue->lock);
+    async_mutex_unlock(&queue->lock);
 
     slow_write(line, len);
 
-    pthread_mutex_lock(&queue->lock);
+    async_mutex_lock(&queue->lock);
 
     if (queue->count == 0) {
-      pthread_cond_signal(&queue->drained);
+      async_condition_signal(&queue->drained);
     }
 
-    pthread_mutex_unlock(&queue->lock);
+    async_mutex_unlock(&queue->lock);
   }
 
   return NULL;
@@ -100,7 +201,7 @@ static size_t async_sink_write(void *user_data, const Logcie_Log *log, const cha
     len = LINE_MAX;
   }
 
-  pthread_mutex_lock(&queue->lock);
+  async_mutex_lock(&queue->lock);
 
   if (queue->count == QUEUE_SLOTS) {
     // Full. Drop the oldest and count it, so a burst costs old lines rather
@@ -116,8 +217,8 @@ static size_t async_sink_write(void *user_data, const Logcie_Log *log, const cha
   queue->len[tail] = len;
   queue->count++;
 
-  pthread_cond_signal(&queue->filled);
-  pthread_mutex_unlock(&queue->lock);
+  async_condition_signal(&queue->filled);
+  async_mutex_unlock(&queue->lock);
   return len;
 }
 
@@ -126,36 +227,36 @@ static size_t async_sink_write(void *user_data, const Logcie_Log *log, const cha
 static void async_sink_flush(void *user_data) {
   Async_Sink *queue = (Async_Sink *)user_data;
 
-  pthread_mutex_lock(&queue->lock);
+  async_mutex_lock(&queue->lock);
 
   while (queue->count > 0) {
-    pthread_cond_signal(&queue->filled);
-    pthread_cond_wait(&queue->drained, &queue->lock);
+    async_condition_signal(&queue->filled);
+    async_condition_wait(&queue->drained, &queue->lock);
   }
 
-  pthread_mutex_unlock(&queue->lock);
+  async_mutex_unlock(&queue->lock);
   fflush(stdout);
 }
 
-static void async_sink_start(Async_Sink *queue) {
+static int async_sink_start(Async_Sink *queue) {
   memset(queue, 0, sizeof(*queue));
   queue->running = 1;
-  pthread_mutex_init(&queue->lock, NULL);
-  pthread_cond_init(&queue->filled, NULL);
-  pthread_cond_init(&queue->drained, NULL);
-  pthread_create(&queue->thread, NULL, async_sink_main, queue);
+  async_mutex_init(&queue->lock);
+  async_condition_init(&queue->filled);
+  async_condition_init(&queue->drained);
+  return async_thread_create(&queue->thread, async_sink_main, queue);
 }
 
 static void async_sink_stop(Async_Sink *queue) {
-  pthread_mutex_lock(&queue->lock);
+  async_mutex_lock(&queue->lock);
   queue->running = 0;
-  pthread_cond_signal(&queue->filled);
-  pthread_mutex_unlock(&queue->lock);
+  async_condition_signal(&queue->filled);
+  async_mutex_unlock(&queue->lock);
 
-  pthread_join(queue->thread, NULL);
-  pthread_cond_destroy(&queue->drained);
-  pthread_cond_destroy(&queue->filled);
-  pthread_mutex_destroy(&queue->lock);
+  async_thread_join(queue->thread);
+  async_condition_destroy(&queue->drained);
+  async_condition_destroy(&queue->filled);
+  async_mutex_destroy(&queue->lock);
 }
 
 static Async_Sink queue;
@@ -167,7 +268,10 @@ static Logcie_Sink slow_sink = {
 };
 
 int main(void) {
-  async_sink_start(&queue);
+  if (!async_sink_start(&queue)) {
+    LOGCIE_FATAL("could not start async sink thread");
+    return 1;
+  }
 
   logcie_remove_all_sinks();
   logcie_add_sink(&slow_sink);
