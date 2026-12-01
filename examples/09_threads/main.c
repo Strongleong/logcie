@@ -34,7 +34,7 @@ bool create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
   return *thread != NULL;
 }
 
-void join_threads(pthread_t *threads) {
+void join_threads(HANDLE threads) {
   WaitForMultipleObjects(THREADS, threads, TRUE, INFINITE);
 
   for (int t = 0; t < THREADS; t++) {
@@ -79,7 +79,7 @@ int main(void) {
 
   for (intptr_t t = 0; t < THREADS; t++) {
     if (!create_thread(&threads[t], t, worker)) {
-      LOGCIE_FATAL("could not start thread %ld", t);
+      LOGCIE_FATAL("could not start thread %lld", (long long)t);
       return 1;
     }
   }

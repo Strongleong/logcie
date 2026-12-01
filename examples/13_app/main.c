@@ -36,7 +36,7 @@ bool create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
   return *thread != NULL;
 }
 
-void join_threads(pthread_t *threads) {
+void join_threads(HANDLE threads) {
   WaitForMultipleObjects(THREADS, threads, TRUE, INFINITE);
 
   for (int t = 0; t < THREADS; t++) {

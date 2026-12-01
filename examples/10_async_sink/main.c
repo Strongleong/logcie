@@ -29,6 +29,10 @@ typedef SRWLOCK            Async_Mutex;
 typedef CONDITION_VARIABLE Async_Condition;
 typedef HANDLE             Async_Thread;
 
+#define WORKER_RET_TYPE    DWORD WINAPI
+#define WORKER_ARG_TYPE    LPVOID
+#define WORKER_RET_VALUE   0
+
 static void async_mutex_init(Async_Mutex *mutex) {
   InitializeSRWLock(mutex);
 }
@@ -72,6 +76,11 @@ static void async_thread_join(Async_Thread thread) {
 }
 #else
 #include <pthread.h>
+
+#define WORKER_RET_TYPE    void *
+#define WORKER_ARG_TYPE    void *
+#define WORKER_RET_VALUE   NULL
+
 typedef pthread_mutex_t Async_Mutex;
 typedef pthread_cond_t  Async_Condition;
 typedef pthread_t       Async_Thread;
@@ -147,11 +156,7 @@ static void slow_write(const char *bytes, size_t len) {
   fwrite(bytes, 1, len, stdout);
 }
 
-#ifdef _WIN32
-static DWORD WINAPI async_sink_main(LPVOID arg) {
-#else
-static void *async_sink_main(void *arg) {
-#endif
+static WORKER_RET_TYPE async_sink_main(WORKER_ARG_TYPE arg) {
   Async_Sink *queue = (Async_Sink *)arg;
 
   for (;;) {
@@ -188,7 +193,7 @@ static void *async_sink_main(void *arg) {
     async_mutex_unlock(&queue->lock);
   }
 
-  return NULL;
+  return WORKER_RET_VALUE;
 }
 
 // The writer. It copies and returns; it never touches the socket.
