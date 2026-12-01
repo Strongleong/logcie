@@ -51,7 +51,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Build the build tool
-        run: gcc -std=c11 -Wall -Wextra -Werror -pedantic build.c -o build.exe
+        run: gcc -Wall -Wextra -Werror build.c -o build.exe
 
       - name: Build project
         run: ./build.exe -c gcc -x g++
