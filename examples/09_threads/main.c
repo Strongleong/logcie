@@ -9,7 +9,6 @@
 
 #define _GNU_SOURCE
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #define LOGCIE_MODULE "worker"
@@ -29,12 +28,12 @@
 
 typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
 
-bool create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
+int create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
   *thread = CreateThread(NULL, 0, worker_fn, (LPVOID)t, 0, NULL);
   return *thread != NULL;
 }
 
-void join_threads(HANDLE threads) {
+void join_threads(HANDLE *threads) {
   WaitForMultipleObjects(THREADS, threads, TRUE, INFINITE);
 
   for (int t = 0; t < THREADS; t++) {
@@ -50,7 +49,7 @@ void join_threads(HANDLE threads) {
 
 typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
 
-bool create_thread(pthread_t *thread, intptr_t t, worker_fn_t worker_fn) {
+int create_thread(pthread_t *thread, intptr_t t, worker_fn_t worker_fn) {
   return pthread_create(thread, NULL, worker_fn, (void *)t) == 0;
 }
 

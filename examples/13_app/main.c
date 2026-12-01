@@ -31,15 +31,15 @@
 
 typedef WORKER_RET_TYPE(worker_fn_t)(WORKER_ARG_TYPE);
 
-bool create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
+int create_thread(HANDLE *thread, intptr_t t, worker_fn_t worker_fn) {
   *thread = CreateThread(NULL, 0, worker_fn, (LPVOID)t, 0, NULL);
   return *thread != NULL;
 }
 
-void join_threads(HANDLE threads) {
-  WaitForMultipleObjects(THREADS, threads, TRUE, INFINITE);
+void join_threads(HANDLE *threads) {
+  WaitForMultipleObjects(WORKERS, threads, TRUE, INFINITE);
 
-  for (int t = 0; t < THREADS; t++) {
+  for (int t = 0; t < WORKERS; t++) {
     CloseHandle(threads[t]);
   }
 }
