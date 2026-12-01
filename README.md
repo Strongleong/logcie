@@ -142,17 +142,8 @@ Logcie uses build system [build.c](https://github.com/Strongleong/build.c)
 ```sh
 cc -o build build.c   # once
 ./build               # compile every example into ./out/
-./build --help
+./build --help        # check this to see all flags and commands available
 ```
-
-| Flag                   | Meaning                                                               |
-| ----                   | -------                                                               |
-| `-d`, `--debug`        | `-ggdb -fsanitize=address -Og -DLOGCIE_DEBUG_CHECKS` instead of `-O3` |
-| `-s`, `--silent`       | only warnings and errors                                              |
-| `-r`, `--dry-run`      | print the commands, run nothing                                       |
-| `-o`, `--outdir`       | output directory (default `./out/`)                                   |
-| `-c`, `--c-compiler`   | C compiler (default `clang`)                                          |
-| `-x`, `--cpp-compiler` | C++ compiler (default `clang++`)                                      |
 
 Each directory under `examples/` is one program, and they are meant to be read
 in order. Each adds one thing to the one before it.
