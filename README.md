@@ -595,12 +595,12 @@ Future versions may address these limitations based on user feedback and require
 The suite lives in `tests/` and is written in the `.tspec` format, run by [strum](https://github.com/Strongleong/Strum).
 
 ```sh
-./build tests                      # whole suite
-./build tests tests/filters        # one directory
-./build tests -t ./path/to/runner  # a different .tspec runner
+./build test                      # whole suite
+./build test tests/filters        # one directory
+./build test -t ./path/to/runner  # a different .tspec runner
 ```
 
-`./build tests` looks for `strum` on `PATH` and fails with a clear message if it is not there. `--tspec-runner` overrides it - the format is not tied to any one implementation.
+`./build test` looks for `strum` on `PATH` and fails with a clear message if it is not there. `--tspec-runner` overrides it - the format is not tied to any one implementation.
 
 Each directory covers one area:
 
@@ -659,7 +659,7 @@ Just change YOURLLIB to something more fitting :)
 The CD workflow runs on a `v*` tag and refuses the release unless three things
 agree:
 
-1. `./build tests` passes.
+1. `./build test` passes.
 2. `LOGCIE_VERSION_MAJOR`/`MINOR`/`RELEASE` in `logcie.h` spell the tag.
 3. `CHANGELOG.md` has a `## v<version>` heading. Its contents become the release
    description.
