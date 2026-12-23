@@ -17,6 +17,7 @@ that supports multiple output sinks, customizable formatting, and flexible filte
 - [Quick Start](#quick-start)
 - [Installation](#installation)
 - [Migrating From v2](#migrating-from-v2)
+- [Configuration Macros](#configuration-macros)
 - [Building Examples](#building-examples)
 - [Basic Usage](#basic-usage)
 - [Log Levels](#log-levels)
@@ -25,23 +26,26 @@ that supports multiple output sinks, customizable formatting, and flexible filte
   - [Writer](#writer)
   - [Flush](#flush)
   - [Filter](#filter)
-- [Configuration Macros](#configuration-macros)
-- [Recursive Logging](#recursive-logging)
+  - [Recursive Logging](#recursive-logging)
 - [Sinks and Output Configuration](#sinks-and-output-configuration)
-  - [Default sink](#default_sink)
+  - [Default sink](#default-sink)
   - [Creating a Custom Sink](#creating-a-custom-sink)
 - [Module-Based Logging](#module-based-logging)
+  - [Per‑file default (macro)](#per‑file-default-macro)
+  - [Per‑call explicit module](#per‑call-explicit-module)
+  - [Library integration](#library-integration)
 - [Memory Management Notes](#memory-management-notes)
 - [Format Tokens](#format-tokens)
   - [Format Examples](#format-examples)
   - [Sub-second Timestamps](#sub-second-timestamps)
 - [Filters](#filters)
-  - [Custom Filter Function](#custom-filter-function)
+  - [Notes:](#notes)
 - [Limitations](#limitations)
 - [Testing](#testing)
 - [Usage in libraries](#usage-in-libraries)
 - [Releasing](#releasing)
 - [License](#license)
+- [Related projects](#related-projects)
 
 ## Quick Start
 
@@ -137,13 +141,14 @@ Define any of these **before** you include `logcie.h` (or before
 
 ## Building Examples
 
-Logcie uses build system [build.c](https://github.com/Strongleong/build.c)
+Logcie uses [build.c](https://github.com/Strongleong/build.c).
 
-```sh
-cc -o build build.c   # once
-./build               # compile every example into ./out/
-./build --help        # check this to see all flags and commands available
+```console
+cc -o build build.c
+./build --help
 ```
+
+Run `./build` to compile the examples into `out/`.
 
 Each directory under `examples/` is one program, and they are meant to be read
 in order. Each adds one thing to the one before it.
@@ -656,19 +661,17 @@ Just change YOURLLIB to something more fitting :)
 
 ## Releasing
 
-The CD workflow runs on a `v*` tag and refuses the release unless three things
-agree:
-
-1. `./build test` passes.
-2. `LOGCIE_VERSION_MAJOR`/`MINOR`/`RELEASE` in `logcie.h` spell the tag.
-3. `CHANGELOG.md` has a `## v<version>` heading. Its contents become the release
-   description.
-
-So releasing is: add the version heading under `## Upcoming` in `CHANGELOG.md`,
-bump the three version macros in `logcie.h`, tag.
+Push a version tag or select an existing tag in the CD workflow. The release
+uses the matching section of `CHANGELOG.md` and runs CI on the tagged commit.
 
 ## License
 
 Logcie is released under the MIT License. See [LICENSE file for more info](./LICENSE)
 
 For questions or contributions, contact: Nikita (Strongleong) Chulkov <nikita_chul@mail.ru>
+
+## Related projects
+
+- [Optly](https://github.com/Strongleong/Optly) — Command-line argument parsing in C.
+- [sfcgi](https://github.com/Strongleong/sfcgi) — FastCGI records and a command-line inspector.
+- [Strum](https://github.com/Strongleong/Strum) — Run command-line tests from `.tspec` files.

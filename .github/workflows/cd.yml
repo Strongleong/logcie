@@ -22,7 +22,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       tag: ${{ inputs.tag || github.ref_name }}
-      source: 'logcie.h'
+      source: ''
 
   release:
     needs: ci
@@ -89,7 +89,7 @@ jobs:
               cp "$dir/$repo$ext" "$asset"
               assets+=("$asset")
             done
-            [[ ${#assets[@]} == 3 ]]
+            [[ ${#assets[@]} == 1 ]]
           fi
 
           sha256sum "${assets[@]}" > SHA256SUMS

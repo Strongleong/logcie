@@ -65,16 +65,6 @@
   a maximum; with an allocator a line exceeds it freely. Defining
   `LOGCIE_MAX_LINE` still works and still wins.
 
-### Added
-- `examples/13_async_sink`: a writer that owns a queue and a thread, for a sink
-  that would otherwise block the caller. Logcie has no worker threads of its
-  own; a writer gets one complete line per call and `writer.flush` is where
-  `logcie_flush()` drains it.
-
-### Fixed
-- `logcie_flush` documented a return value it does not have, and
-  `logcie_get_default_sink` documented a const pointer it never returned.
-
 ## v3.0.0
 
 ### Added
@@ -194,16 +184,6 @@ behaviour gains one space.
   `logcie_add_sink` returns 0 once `LOGCIE_MAX_SINKS` sinks are registered
 - `$d`, `$t` and `$z` convert the timestamp on first use rather than on every
   line. The instant recorded is unchanged, still captured at the call site
-- Internal macros renamed to `LOGCIE_INTERNAL_*`. The previous names began with
-  an underscore followed by an uppercase letter, which C reserves for the
-  implementation
-
-### Fixed
-- Both examples in the header documentation did not compile: filter
-  constructors were shown as struct fields, and `stdout`/`fopen()` appeared in
-  file-scope initializers where they are not constant expressions
-- Documentation for `$<n` padding, sink limits, filter status, and when
-  `logcie_add_sink` fails
 
 ## v1.1.0
 - Introduced hierarchical modules and filterling by module prefixes
@@ -220,9 +200,6 @@ behaviour gains one space.
   literal, which is an rvalue there
 - `logcie_printf_formatter` asserted on `writer->data`, which it never uses,
   breaking custom writers that do not need it
-
-### Added
-- `.tspec` test suite in `tests/`, run with `./build tests`
 
 ## v1.0.0
 - First release
