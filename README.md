@@ -659,11 +659,6 @@ If you need to have fallback logging this can be used instead of `(void *)0`:
 
 Just change YOURLLIB to something more fitting :)
 
-## Releasing
-
-Push a version tag or select an existing tag in the CD workflow. The release
-uses the matching section of `CHANGELOG.md` and runs CI on the tagged commit.
-
 ## License
 
 Logcie is released under the MIT License. See [LICENSE file for more info](./LICENSE)
