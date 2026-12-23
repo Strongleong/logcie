@@ -86,3 +86,103 @@ jobs:
           name: binary-${{ runner.os }}-${{ runner.arch }}
           path: out/${{ github.event.repository.name }}
           if-no-files-found: error
+
+  windows-mingw:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    name: windows (mingw)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # NOTE: Git for Windows checks symlinks out as plain files unless told not to.
+      - name: Keep symlinks
+        run: git config --global core.symlinks true
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      # NOTE: Tests may call cc, which MinGW does not have. The copy stays next to gcc, which finds its tools from there.
+      - name: Add cc
+        run: cp "$(command -v gcc)" "$(dirname "$(command -v gcc)")/cc.exe"
+
+      - name: Build Strum
+        run: |
+          git clone --depth 1 --branch v1.4.0 https://github.com/Strongleong/Strum strum
+          cd strum
+          gcc build.c -o build.exe
+          ./build.exe -c gcc
+          cygpath -w "$PWD/out" >> "$GITHUB_PATH"
+
+      - name: Build the build tool
+        run: gcc -Wall -Wextra -Werror build.c -o build.exe
+
+      - name: Build project
+        run: ./build.exe -c gcc -x g++
+
+      # NOTE: With winsymlinks, ln -s in tests makes real Windows links instead of copies.
+      - name: Test
+        env:
+          MSYS: winsymlinks:nativestrict
+        run: ./build.exe test
+
+  windows-msvc:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    name: windows (msvc)
+    runs-on: windows-latest
+
+    steps:
+      - name: Keep symlinks
+        shell: bash
+        run: git config --global core.symlinks true
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - uses: step-security/msvc-dev-cmd@v1
+
+      - name: Build the build tool
+        shell: cmd
+        run: cl /nologo /W4 /WX /std:c11 /TC build.c /Fe:build.exe
+
+      - name: Build project
+        shell: cmd
+        run: build.exe -c cl -x cl
+
+      # NOTE: Tests may call cc and c++ with gcc-style flags. Clang takes those and builds with the MSVC headers, runtime
+      # and linker. It must be the clang that comes with Visual Studio: the MSVC C++ headers refuse an older one, like the
+      # one in C:\Program Files\LLVM. The copies stay next to clang, which finds its own headers from there.
+      - name: Add cc and c++
+        shell: bash
+        run: |
+          llvm="$(cygpath -u "$VCINSTALLDIR")Tools/Llvm/x64/bin"
+          cp "$llvm/clang.exe" "$llvm/cc.exe"
+          cp "$llvm/clang.exe" "$llvm/c++.exe"
+          cygpath -w "$llvm" >> "$GITHUB_PATH"
+
+      - name: Build Strum
+        shell: cmd
+        run: |
+          git clone --depth 1 --branch v1.4.0 https://github.com/Strongleong/Strum strum || exit /b 1
+          cd strum
+          cl /nologo /W4 /WX /std:c11 /TC build.c /Fe:build.exe || exit /b 1
+          build.exe -c cl -x cl || exit /b 1
+          echo %CD%\out>> %GITHUB_PATH%
+
+      - name: Test
+        shell: bash
+        env:
+          MSYS: winsymlinks:nativestrict
+        run: ./build.exe test
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.tag && !inputs.source
+        with:
+          name: binary-${{ runner.os }}-${{ runner.arch }}
+          path: out/${{ github.event.repository.name }}.exe
+          if-no-files-found: error
