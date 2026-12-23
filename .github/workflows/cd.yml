@@ -2,56 +2,95 @@ name: CD
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: [ 'v[0-9]+.[0-9]+.[0-9]+' ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release (vX.Y.Z)
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: cd-${{ inputs.tag || github.ref_name }}
 
 jobs:
+  ci:
+    if: github.event.deleted != true
+    uses: ./.github/workflows/ci.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+      source: 'logcie.h'
+
   release:
+    needs: ci
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      SOURCE: ${{ needs.ci.outputs.source }}
 
     steps:
       - uses: actions/checkout@v6
-
-      - name: Build Strum
-        run: |
-          git clone --depth 1 https://github.com/Strongleong/Strum strum
-          cd strum
-          cc build.c -o build
-          ./build -c cc
-          echo "$PWD/out" >> "$GITHUB_PATH"
-
-      - name: Build and test
-        run: |
-          cc build.c -o build
-          ./build && ./build test
-
-      - name: Check the changelog has an entry for this tag
-        run: |
-          if ! grep -Fxq "## ${GITHUB_REF_NAME}" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no '## ${GITHUB_REF_NAME}' heading"
-            exit 1
-          fi
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Prepare release notes
+        env:
+          TESTED: ${{ needs.ci.outputs.commit }}
         run: |
-          awk -v heading="## ${GITHUB_REF_NAME}" '
+          [[ "$(git rev-parse HEAD)" == "$TESTED" ]]
+          awk -v heading="## $TAG" '
             $0 == heading { found=1; next }
             found && /^## / { exit }
             found { print }
           ' CHANGELOG.md > release-notes.md
 
           if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "::error::Could not extract changelog entry for ${GITHUB_REF_NAME}"
+            echo "::error::Missing or empty CHANGELOG.md entry for $TAG"
             exit 1
           fi
 
-          cat release-notes.md
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+      - uses: actions/download-artifact@v8
+        if: env.SOURCE == ''
         with:
-          body_path: ${{ github.workspace }}/release-notes.md
-          token: ${{ secrets.GITHUB_TOKEN }}
+          pattern: binary-*
+          path: dist
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="${GITHUB_REPOSITORY#*/}"
+          name="$repo-$TAG"
+          if [[ -n "$SOURCE" ]]; then
+            files=("$SOURCE" README.md LICENSE CHANGELOG.md)
+            if [[ -d examples ]]; then
+              files+=(examples)
+            elif [[ -f src/main.c ]]; then
+              files+=(src/main.c)
+            fi
+
+            git archive --prefix="$name/" -o "$name.tar.gz" HEAD -- "${files[@]}"
+            assets=("$SOURCE" "$name.tar.gz")
+          else
+            assets=()
+            for dir in dist/binary-*; do
+              platform="${dir#dist/binary-}"
+              ext=""
+              if [[ "$platform" == Windows-* ]]; then
+                ext=".exe"
+              fi
+
+              asset="$name-$platform$ext"
+              cp "$dir/$repo$ext" "$asset"
+              assets+=("$asset")
+            done
+            [[ ${#assets[@]} == 3 ]]
+          fi
+
+          sha256sum "${assets[@]}" > SHA256SUMS
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file release-notes.md "${assets[@]}" SHA256SUMS

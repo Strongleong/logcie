@@ -6,16 +6,55 @@ on:
   pull_request:
     branches: [ master ]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      source:
+        type: string
+    outputs:
+      source:
+        value: ${{ inputs.source }}
+      commit:
+        value: ${{ jobs.prepare.outputs.commit }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ inputs.tag || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.ref.outputs.commit }}
+      skip: ${{ steps.ref.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          fetch-depth: 0
+
+      - id: ref
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [[ -n "$TAG" ]]; then
+            [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$commit" ]]
+          elif [[ "$GITHUB_EVENT_NAME" == push ]] && git tag --points-at HEAD | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+'; then
+            echo "CD runs CI for this tag"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
   tests:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -25,22 +64,32 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Build Strum
         run: |
-          git clone --depth 1 https://github.com/Strongleong/Strum strum
+          git clone --depth 1 --branch v1.4.0 https://github.com/Strongleong/Strum strum
           cd strum
           cc build.c -o build
           ./build -c cc
           echo "$PWD/out" >> "$GITHUB_PATH"
-
 
       - name: Build and test
         run: |
           cc build.c -o build
           ./build && ./build test
 
+      - uses: actions/upload-artifact@v7
+        if: inputs.tag && !inputs.source
+        with:
+          name: binary-${{ runner.os }}-${{ runner.arch }}
+          path: out/${{ github.event.repository.name }}
+          if-no-files-found: error
+
   windows-mingw:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     name: windows (mingw)
     runs-on: windows-latest
     defaults:
@@ -48,7 +97,25 @@ jobs:
         shell: bash
 
     steps:
+      # NOTE: Git for Windows checks symlinks out as plain files unless told not to.
+      - name: Keep symlinks
+        run: git config --global core.symlinks true
+
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      # NOTE: Tests may call cc, which MinGW does not have. The copy stays next to gcc, which finds its tools from there.
+      - name: Add cc
+        run: cp "$(command -v gcc)" "$(dirname "$(command -v gcc)")/cc.exe"
+
+      - name: Build Strum
+        run: |
+          git clone --depth 1 --branch v1.4.0 https://github.com/Strongleong/Strum strum
+          cd strum
+          gcc build.c -o build.exe
+          ./build.exe -c gcc
+          cygpath -w "$PWD/out" >> "$GITHUB_PATH"
 
       - name: Build the build tool
         run: gcc -Wall -Wextra -Werror build.c -o build.exe
@@ -56,12 +123,26 @@ jobs:
       - name: Build project
         run: ./build.exe -c gcc -x g++
 
+      # NOTE: With winsymlinks, ln -s in tests makes real Windows links instead of copies.
+      - name: Test
+        env:
+          MSYS: winsymlinks:nativestrict
+        run: ./build.exe test
+
   windows-msvc:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     name: windows (msvc)
     runs-on: windows-latest
 
     steps:
+      - name: Keep symlinks
+        shell: bash
+        run: git config --global core.symlinks true
+
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - uses: step-security/msvc-dev-cmd@v1
 
@@ -72,3 +153,36 @@ jobs:
       - name: Build project
         shell: cmd
         run: build.exe -c cl -x cl
+
+      # NOTE: Tests may call cc and c++ with gcc-style flags. Clang takes those and builds with the MSVC headers, runtime
+      # and linker. It must be the clang that comes with Visual Studio: the MSVC C++ headers refuse an older one, like the
+      # one in C:\Program Files\LLVM. The copies stay next to clang, which finds its own headers from there.
+      - name: Add cc and c++
+        shell: bash
+        run: |
+          llvm="$(cygpath -u "$VCINSTALLDIR")Tools/Llvm/x64/bin"
+          cp "$llvm/clang.exe" "$llvm/cc.exe"
+          cp "$llvm/clang.exe" "$llvm/c++.exe"
+          cygpath -w "$llvm" >> "$GITHUB_PATH"
+
+      - name: Build Strum
+        shell: cmd
+        run: |
+          git clone --depth 1 --branch v1.4.0 https://github.com/Strongleong/Strum strum || exit /b 1
+          cd strum
+          cl /nologo /W4 /WX /std:c11 /TC build.c /Fe:build.exe || exit /b 1
+          build.exe -c cl -x cl || exit /b 1
+          echo %CD%\out>> %GITHUB_PATH%
+
+      - name: Test
+        shell: bash
+        env:
+          MSYS: winsymlinks:nativestrict
+        run: ./build.exe test
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.tag && !inputs.source
+        with:
+          name: binary-${{ runner.os }}-${{ runner.arch }}
+          path: out/${{ github.event.repository.name }}.exe
+          if-no-files-found: error
